@@ -79,7 +79,7 @@ func SyncUserStubs() {
 
 	// Add stubs for files not yet tracked locally.
 	for _, f := range files {
-		if filesystem.IsInManifest(mosaicDir, f.Name) {
+		if !filesystem.IsSafeFileName(f.Name) || filesystem.IsInManifest(mosaicDir, f.Name) {
 			continue
 		}
 		if err := filesystem.AddToManifest(mosaicDir, f.Name, f.Size, accountID, f.ContentHash); err != nil {

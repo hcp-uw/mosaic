@@ -1,369 +1,369 @@
 package p2p
 
-/*
-
-TURN relay fallback for peers that cannot establish direct UDP connections.
-
-Flow:
-  1. ConnectToPeer sets up direct UDP and starts hole-punching.
-  2. If no pong arrives within turnFallbackTimeout, ConnectViaTURN is called.
-  3. ConnectViaTURN dials the relay server (internal/turn), wraps the relay
-     client in a relayPacketConn, and replaces PeerInfo.Conn with it.
-  4. A dedicated receive goroutine reads from the relay and forwards frames to
-     processPeerMessage — the rest of the stack sees no difference.
-  5. When the peer that receives TURNRelayAddr calls connectAsRelayFollower,
-     it dials the same relay server from its own side, establishing the
-     bidirectional session without any IP:port permission checks.
-  6. Every stunRetryInterval the ping routine calls tryPromoteToDirectUDP for
-     each TURN-relayed peer. If a hole-punch succeeds (pong arrives on serverConn)
-     the peer is promoted back to direct UDP and the relay is released.
-
-Why this fixes symmetric NAT:
-  The relay server identifies peers by peer ID, not by IP:port. Each side
-  connects independently using a fresh UDP socket; the server records both
-  source addresses and forwards data between them. No permissions to match,
-  no port-mismatch from symmetric NAT remapping.
-
-*/
+// Relay fallback, in order of preference:
+//
+//  1. Direct UDP with hole punching
+//  2. The UDP relay (internal/turn), when punching fails but UDP works, usually symmetric NAT on both ends
+//  3. The TCP relay on 443, when UDP is blocked outright
+//
+// Every node allocates on the UDP relay as soon as it joins, so a peer that
+// relays to us always finds us there. Switching a peer onto a relay doesn't
+// count as connected: RelayVerified only flips once a pong comes back over
+// that relay, and a UDP relay that stays unverified for relayVerifyTimeout
+// falls through to TCP. While the session isn't up we resend our HandshakeInit
+// over the relay, since the copy sent direct never arrived.
 
 import (
 	"context"
 	"crypto/ecdh"
 	"fmt"
-	"io"
 	"net"
-	"sync"
 	"time"
 
 	"github.com/hcp-uw/mosaic/internal/api"
 	"github.com/hcp-uw/mosaic/internal/turn"
 )
 
-// forceTURN forces all peers onto the TURN relay immediately, skipping
-// direct UDP hole-punching. Set to true to simulate symmetric NAT in testing.
-const forceTURN = false
+// transport names the path a frame arrived on or a peer is reached through
+type transport int
 
-// turnFallbackTimeout is how long we wait for a direct pong before falling back
-// to the relay (TURN if enabled, otherwise the TCP relay). 1s when forceTURN is
-// set (instant fallback for testing).
-//
-// In production this must sit a full ping cycle below peerPongTimeout (30s) so
-// the fallback fires on the t=20s tick and gets a chance to reset LastPeerPong
-// before the t=30s eviction tick. With pings every 10s, 15s triggers after two
-// missed pings (t=20s) while leaving a 10s margin before eviction. A value ≥20s
-// would collide with eviction on the same tick and could evict the peer instead
-// of relaying it.
-var turnFallbackTimeout = func() time.Duration {
-	if forceTURN {
-		return 1 * time.Second
-	}
-	return 15 * time.Second
-}()
+const (
+	transportDirect transport = iota
+	transportQUIC
+	transportTURN
+	transportTCPRelay
+)
 
-// relayDialTimeout is how long ConnectViaTURN / connectAsRelayFollower waits
-// for the other side to register with the relay server before giving up.
-const relayDialTimeout = 15 * time.Second
-
-// relayState owns the relay client and the PacketConn adapter for one peer.
-type relayState struct {
-	client    *turn.Client
-	relayConn net.PacketConn // relayPacketConn wrapping the client
-	peerAddr  *net.UDPAddr   // peer's original STUN-reported address
-}
-
-func (rs *relayState) close() {
-	if rs.relayConn != nil {
-		rs.relayConn.Close()
+func (kind transport) String() string {
+	switch kind {
+	case transportTURN:
+		return "UDP relay"
+	case transportTCPRelay:
+		return "TCP relay"
+	case transportQUIC:
+		return "QUIC"
+	default:
+		return "direct"
 	}
 }
 
-// relayPacketConn adapts a turn.Client to the net.PacketConn interface so the
-// rest of the p2p stack can write to a relay peer exactly like a direct peer.
-// WriteTo ignores the addr argument — the target is baked into the relay client.
-// ReadFrom blocks on the client's RecvChan with an optional read deadline.
-type relayPacketConn struct {
-	client   *turn.Client
-	peerAddr *net.UDPAddr // returned as the "from" address by ReadFrom
+// Fallback timing, vars so tests can shorten them
+var (
+	// directTimeout is how long a direct peer may go without a pong before we relay.
+	// It fires on the 20s ping tick, a full tick before the 30s eviction
+	directTimeout = 15 * time.Second
 
-	mu           sync.Mutex
-	readDeadline time.Time
+	// relayVerifyTimeout is how long a UDP relay may go unverified before falling to TCP
+	relayVerifyTimeout = 8 * time.Second
+
+	// turnAllocateTimeout bounds one attempt to get a relay allocation
+	turnAllocateTimeout = 5 * time.Second
+
+	// turnRetryInterval spaces out allocation attempts while the relay is unreachable
+	turnRetryInterval = 30 * time.Second
+)
+
+// turnPacketConn routes one peer's writes through the shared relay allocation
+type turnPacketConn struct {
+	relay  *turn.Client
+	peerID string
 }
 
-func (r *relayPacketConn) WriteTo(b []byte, _ net.Addr) (int, error) {
-	if err := r.client.Send(b); err != nil {
+func (conn *turnPacketConn) WriteTo(data []byte, _ net.Addr) (int, error) {
+	if err := conn.relay.Send(conn.peerID, data); err != nil {
 		return 0, err
 	}
-	return len(b), nil
+	return len(data), nil
 }
 
-func (r *relayPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
-	r.mu.Lock()
-	dl := r.readDeadline
-	r.mu.Unlock()
-
-	var timer <-chan time.Time
-	if !dl.IsZero() {
-		d := time.Until(dl)
-		if d <= 0 {
-			return 0, nil, &relayTimeoutError{}
-		}
-		timer = time.NewTimer(d).C
-	}
-
-	select {
-	case data, ok := <-r.client.RecvChan():
-		if !ok {
-			return 0, nil, io.EOF
-		}
-		n := copy(b, data)
-		return n, r.peerAddr, nil
-	case <-timer:
-		return 0, nil, &relayTimeoutError{}
-	}
+// ReadFrom is unused, relayed frames arrive through the relay client's OnData
+func (conn *turnPacketConn) ReadFrom([]byte) (int, net.Addr, error) {
+	return 0, nil, fmt.Errorf("turnPacketConn: ReadFrom not supported")
 }
 
-func (r *relayPacketConn) SetDeadline(t time.Time) error {
-	r.mu.Lock()
-	r.readDeadline = t
-	r.mu.Unlock()
-	return nil
-}
+// Close is a no-op because the allocation is shared by every relayed peer
+func (conn *turnPacketConn) Close() error                       { return nil }
+func (conn *turnPacketConn) LocalAddr() net.Addr                { return conn.relay.LocalAddr() }
+func (conn *turnPacketConn) SetDeadline(_ time.Time) error      { return nil }
+func (conn *turnPacketConn) SetReadDeadline(_ time.Time) error  { return nil }
+func (conn *turnPacketConn) SetWriteDeadline(_ time.Time) error { return nil }
 
-func (r *relayPacketConn) SetReadDeadline(t time.Time) error  { return r.SetDeadline(t) }
-func (r *relayPacketConn) SetWriteDeadline(_ time.Time) error { return nil }
-func (r *relayPacketConn) LocalAddr() net.Addr                { return r.client.LocalAddr() }
-func (r *relayPacketConn) Close() error                       { r.client.Close(); return nil }
-
-// relayTimeoutError satisfies net.Error so that deadline-based read loops
-// distinguish timeout from fatal errors and keep the connection alive.
-type relayTimeoutError struct{}
-
-func (e *relayTimeoutError) Error() string   { return "relay: i/o timeout" }
-func (e *relayTimeoutError) Timeout() bool   { return true }
-func (e *relayTimeoutError) Temporary() bool { return true }
-
-// ConnectViaTURN is called when direct hole-punching has timed out for a peer.
-// It dials the relay server, wraps the relay client in a relayPacketConn,
-// replaces PeerInfo.Conn, and starts a receive goroutine.
-func (c *Client) ConnectViaTURN(peerID string) error {
+// startTURN keeps trying to allocate on the UDP relay until it succeeds or the client stops
+func (c *Client) startTURN() {
 	if c.turnAddr == "" {
-		return fmt.Errorf("TURN: no relay server configured")
+		return
+	}
+	for {
+		if _, err := c.ensureTURN(); err == nil {
+			return
+		} else {
+			fmt.Printf("[TURN] relay %s unavailable: %v\n", c.turnAddr, err)
+		}
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-time.After(turnRetryInterval):
+		}
+	}
+}
+
+// ensureTURN returns the relay allocation, dialing it on first use
+func (c *Client) ensureTURN() (*turn.Client, error) {
+	c.turnDialMu.Lock()
+	defer c.turnDialMu.Unlock()
+
+	c.mutex.RLock()
+	existing, myID := c.turnRelay, c.id
+	c.mutex.RUnlock()
+	if existing != nil {
+		return existing, nil
+	}
+	if c.turnAddr == "" {
+		return nil, fmt.Errorf("no UDP relay configured")
+	}
+	if myID == "" {
+		return nil, fmt.Errorf("not registered with STUN yet")
 	}
 
-	c.mutex.Lock()
-	peer := c.peers[peerID]
-	if peer == nil {
-		c.mutex.Unlock()
-		return fmt.Errorf("TURN: peer %s not found", peerID)
-	}
-	if peer.ViaTURN {
-		c.mutex.Unlock()
-		return nil // already relayed — skip duplicate dial
-	}
-	// Extend the eviction deadline so the peer is not removed while turn.Dial()
-	// blocks waiting for RelayReady (up to relayDialTimeout = 15s).
-	peer.LastPeerPong = time.Now()
-	c.mutex.Unlock()
-
-	fmt.Printf("[TURN] hole-punch timed out for %s — dialing relay\n", peerID[:minPeerIDLen(peerID)])
-
-	dialCtx, dialCancel := context.WithTimeout(c.ctx, relayDialTimeout)
-	defer dialCancel()
-
-	relayClient, err := turn.Dial(dialCtx, c.turnAddr, c.id, peerID)
+	ctx, cancel := context.WithTimeout(c.ctx, turnAllocateTimeout)
+	defer cancel()
+	relay, err := turn.Dial(ctx, c.turnAddr, myID, turn.ClientHandlers{
+		OnData:  c.handleTURNData,
+		OnError: c.handleTURNError,
+	})
 	if err != nil {
-		return fmt.Errorf("TURN: relay dial failed for %s: %w", peerID, err)
+		return nil, err
 	}
-
-	rpc := &relayPacketConn{client: relayClient, peerAddr: peer.Address}
-	rs := &relayState{
-		client:    relayClient,
-		relayConn: rpc,
-		peerAddr:  peer.Address,
-	}
-
 	c.mutex.Lock()
-	peer = c.peers[peerID] // re-read under write lock
-	if peer == nil {
-		c.mutex.Unlock()
-		rs.close()
-		return fmt.Errorf("TURN: peer %s disappeared", peerID)
+	c.turnRelay = relay
+	c.mutex.Unlock()
+	fmt.Printf("[TURN] allocated on relay %s as %s\n", c.turnAddr, shortPeerID(myID))
+	return relay, nil
+}
+
+func (c *Client) closeTURN() {
+	c.mutex.Lock()
+	relay := c.turnRelay
+	c.turnRelay = nil
+	c.mutex.Unlock()
+	if relay != nil {
+		relay.Close()
 	}
-	if peer.ViaTURN {
-		// Duplicate concurrent ConnectViaTURN call — discard this allocation.
-		c.mutex.Unlock()
-		rs.close()
+}
+
+func (c *Client) handleTURNData(senderID string, payload []byte) {
+	c.activateRelayForSender(senderID, transportTURN)
+	c.processPeerMessage(payload, nil, transportTURN)
+}
+
+// handleTURNError drops a peer the relay can't reach straight to the TCP relay instead of waiting out the verify timeout
+func (c *Client) handleTURNError(code byte, peerID string) {
+	if code != turn.ErrorTargetUnknown {
+		return
+	}
+	c.mutex.RLock()
+	peer := c.peers[peerID]
+	waiting := peer != nil && peer.ViaTURN && peer.RelayKind == transportTURN && !peer.RelayVerified
+	c.mutex.RUnlock()
+	if !waiting {
+		return
+	}
+	fmt.Printf("[TURN] %s has no relay allocation — trying TCP relay\n", shortPeerID(peerID))
+	go c.fallBackToTCPRelay(peerID)
+}
+
+func (c *Client) fallBackToTCPRelay(peerID string) {
+	if c.tcpRelayAddr == "" {
+		return
+	}
+	if err := c.ConnectViaTCPRelay(peerID); err != nil {
+		c.notifyError(fmt.Errorf("TCP relay fallback failed for %s: %w", peerID, err))
+	}
+}
+
+// ConnectViaTURN moves peerID onto the UDP relay and starts the handshake over it
+func (c *Client) ConnectViaTURN(peerID string) error {
+	relay, err := c.ensureTURN()
+	if err != nil {
+		return err
+	}
+	if !c.switchPeerToRelay(peerID, &turnPacketConn{relay: relay, peerID: peerID}, transportTURN) {
 		return nil
 	}
-	peer.Conn = rs.relayConn
-	peer.ViaTURN = true
-	peer.LastPeerPong = time.Now()
-	c.mutex.Unlock()
-
-	go c.handleTURNMessages(peerID, rs)
-
-	fmt.Printf("[TURN] relay active for peer %s via %s\n", peerID[:minPeerIDLen(peerID)], c.turnAddr)
-
-	// Notify the peer of the relay server address via the STUN forwarding path.
-	// We send c.turnAddr (the relay server address) rather than a per-peer
-	// allocated relay port. The receiver's connectAsRelayFollower dials the
-	// same server and the server matches both sides by peer ID.
-	fwdMsg := api.NewTURNRelayAddrFwdMessage(c.id, api.TURNRelayAddrFwdData{
-		TargetPeerID: peerID,
-		RelayAddr:    c.turnAddr,
-	})
-	if err := c.sendToServer(fwdMsg); err != nil {
-		fmt.Printf("[TURN] could not forward relay addr for %s via STUN: %v\n", peerID[:minPeerIDLen(peerID)], err)
-	}
+	fmt.Printf("[TURN] direct path to %s timed out — relaying via %s\n", shortPeerID(peerID), c.turnAddr)
+	c.kickRelayedPeer(peerID)
 	return nil
 }
 
-// connectAsRelayFollower is called when we receive a TURNRelayAddr message
-// telling us the relay server address that the initiator peer connected to.
-// We dial the same relay server from our side, completing the bidirectional
-// relay session.
-func (c *Client) connectAsRelayFollower(initiatorID, relayServerAddr string) {
-	c.mutex.RLock()
-	peer, ok := c.peers[initiatorID]
-	c.mutex.RUnlock()
-
-	if !ok || peer == nil {
-		fmt.Printf("[TURN] follower: initiator peer %s not found\n", initiatorID[:minPeerIDLen(initiatorID)])
-		return
-	}
-
-	// Guard against concurrent or duplicate follower dials.
+// switchPeerToRelay points the peer at conn. It reports false when the peer is
+// gone or already on this relay
+func (c *Client) switchPeerToRelay(peerID string, conn net.PacketConn, kind transport) bool {
 	c.mutex.Lock()
-	if peer.ViaTURN {
-		c.mutex.Unlock()
-		return
+	defer c.mutex.Unlock()
+	peer := c.peers[peerID]
+	if peer == nil || (peer.ViaTURN && peer.RelayKind == kind) {
+		return false
 	}
-	// Extend the eviction deadline so the peer is not removed while turn.Dial()
-	// blocks waiting for RelayReady (up to relayDialTimeout = 15s).
-	peer.LastPeerPong = time.Now()
-	c.mutex.Unlock()
-
-	fmt.Printf("[TURN] dialing relay as follower for %s via %s\n",
-		initiatorID[:minPeerIDLen(initiatorID)], relayServerAddr)
-
-	dialCtx, dialCancel := context.WithTimeout(c.ctx, relayDialTimeout)
-	defer dialCancel()
-
-	relayClient, err := turn.Dial(dialCtx, relayServerAddr, c.id, initiatorID)
-	if err != nil {
-		fmt.Printf("[TURN] follower dial failed for %s: %v\n", initiatorID[:minPeerIDLen(initiatorID)], err)
-		return
-	}
-
-	rpc := &relayPacketConn{client: relayClient, peerAddr: peer.Address}
-	rs := &relayState{
-		client:    relayClient,
-		relayConn: rpc,
-		peerAddr:  peer.Address,
-	}
-
-	c.mutex.Lock()
-	peer = c.peers[initiatorID]
-	if peer == nil {
-		c.mutex.Unlock()
-		rs.close()
-		return
-	}
-	if peer.ViaTURN {
-		c.mutex.Unlock()
-		rs.close()
-		return
-	}
-	peer.Conn = rs.relayConn
+	peer.Conn = conn
 	peer.ViaTURN = true
+	peer.RelayKind = kind
+	peer.RelayStartedAt = time.Now()
+	peer.RelayVerified = false
+	// Give the relay a fresh eviction window
 	peer.LastPeerPong = time.Now()
-	ephPrivBytes := peer.EphemeralPrivKey
-	c.mutex.Unlock()
+	return true
+}
 
-	go c.handleTURNMessages(initiatorID, rs)
+// activateRelayForSender sends our replies back the way a relayed frame came.
+// A UDP relay frame upgrades a peer that was on TCP, but TCP never downgrades a working UDP relay
+func (c *Client) activateRelayForSender(senderID string, kind transport) {
+	c.mutex.RLock()
+	peer := c.peers[senderID]
+	turnRelay, tcpRelay := c.turnRelay, c.tcpRelay
+	c.mutex.RUnlock()
+	if peer == nil {
+		return
+	}
 
-	fmt.Printf("[TURN] follower relay active for peer %s\n", initiatorID[:minPeerIDLen(initiatorID)])
-
-	// Re-send HandshakeInit over the relay path so both sides can complete the
-	// X25519 key exchange (the original init was dropped by NAT).
-	if len(ephPrivBytes) > 0 {
-		go func() {
-			ephPriv, err := ecdh.X25519().NewPrivateKey(ephPrivBytes)
-			if err != nil {
-				return
-			}
-			initMsg := c.buildHandshakeInit(ephPriv.PublicKey().Bytes())
-			data, _ := initMsg.Serialize()
-			rpc.WriteTo(data, nil) //nolint:errcheck — best-effort
-		}()
+	var conn net.PacketConn
+	switch kind {
+	case transportTURN:
+		if turnRelay == nil {
+			return
+		}
+		conn = &turnPacketConn{relay: turnRelay, peerID: senderID}
+	case transportTCPRelay:
+		if tcpRelay == nil {
+			return
+		}
+		c.mutex.RLock()
+		alreadyRelayed := peer.ViaTURN
+		c.mutex.RUnlock()
+		if alreadyRelayed {
+			return
+		}
+		conn = &tcpRelayPacketConn{relay: tcpRelay, peerID: senderID}
+	default:
+		return
+	}
+	if c.switchPeerToRelay(senderID, conn, kind) {
+		fmt.Printf("[%s] %s reached us over the relay — replying the same way\n", kind, shortPeerID(senderID))
+		c.kickRelayedPeer(senderID)
 	}
 }
 
-// handleTURNMessages reads frames arriving on the relay and routes them through
-// the normal peer message pipeline. Runs until the relay closes or the client
-// context is cancelled, then releases the relay connection.
-func (c *Client) handleTURNMessages(peerID string, rs *relayState) {
-	defer func() {
-		rs.close()
-		// Only clear Conn if it still points at THIS relay's PacketConn.
-		c.mutex.Lock()
-		if peer, ok := c.peers[peerID]; ok && peer.Conn == rs.relayConn {
-			peer.Conn = nil
-			peer.ViaTURN = false
-		}
-		c.mutex.Unlock()
-		fmt.Printf("[TURN] relay closed for peer %s\n", peerID[:minPeerIDLen(peerID)])
-	}()
+// kickRelayedPeer sends our HandshakeInit (if the session isn't up yet) and a ping over the peer's current path
+func (c *Client) kickRelayedPeer(peerID string) {
+	c.mutex.RLock()
+	peer := c.peers[peerID]
+	var ephemeralKey []byte
+	if peer != nil && !peer.HandshakeDone && len(peer.EphemeralPrivKey) > 0 {
+		ephemeralKey = append([]byte(nil), peer.EphemeralPrivKey...)
+	}
+	c.mutex.RUnlock()
+	if peer == nil {
+		return
+	}
+	if ephemeralKey != nil {
+		c.sendHandshakeInit(peer, ephemeralKey)
+	}
+	c.sendPeerPing(peerID) //nolint:errcheck — best effort, the next tick pings again
+}
 
-	buf := make([]byte, 65507)
-	for {
-		if c.ctx.Err() != nil {
-			return
-		}
-		rs.relayConn.SetReadDeadline(time.Now().Add(35 * time.Second))
-		n, _, err := rs.relayConn.ReadFrom(buf)
-		if err != nil {
-			if c.ctx.Err() != nil {
-				return
-			}
-			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-				// Idle deadline — reset and keep the relay alive.
-				continue
-			}
-			c.notifyError(fmt.Errorf("TURN recv error for peer %s: %w", peerID, err))
-			return
-		}
-		msg := make([]byte, n)
-		copy(msg, buf[:n])
-		c.processPeerMessage(msg, rs.peerAddr, false)
+// sendHandshakeInit sends our signed HandshakeInit in the clear over the peer's current Conn
+func (c *Client) sendHandshakeInit(peer *PeerInfo, ephemeralKey []byte) {
+	privateKey, err := ecdh.X25519().NewPrivateKey(ephemeralKey)
+	if err != nil {
+		return
+	}
+	data, err := c.buildHandshakeInit(privateKey.PublicKey().Bytes()).Serialize()
+	if err != nil {
+		return
+	}
+	c.mutex.RLock()
+	conn, address := peer.Conn, peer.Address
+	c.mutex.RUnlock()
+	if conn != nil {
+		conn.WriteTo(data, address) //nolint:errcheck — best effort, resent every tick until the session is up
 	}
 }
 
-// tryPromoteToDirectUDP sends hole-punch packets on the real serverConn for a
-// relay-relayed peer. If the peer responds directly, the normal ping/pong
-// machinery updates LastPeerPong and promotion happens naturally on the next
-// ping cycle. Called from the ping routine.
+// tryPromoteToDirectUDP sends an encrypted ping straight to a relayed peer. If
+// the NAT now lets it through, the peer answers on its direct socket and the
+// PeerPong handler moves the peer back off the relay. Only peers with a session
+// qualify, so a spoofed plaintext pong can't pull anyone off the relay
 func (c *Client) tryPromoteToDirectUDP(peerID string) {
 	c.mutex.RLock()
 	peer := c.peers[peerID]
-	serverConn := c.serverConn
+	serverConn, myID := c.serverConn, c.id
+	var address *net.UDPAddr
+	ready := false
+	if peer != nil {
+		address = peer.Address
+		ready = peer.ViaTURN && peer.HandshakeDone
+	}
 	c.mutex.RUnlock()
-
-	if peer == nil || !peer.ViaTURN || serverConn == nil {
+	if !ready || serverConn == nil || address == nil {
 		return
 	}
-
-	punch := []byte("STUN_PUNCH")
-	for range 3 {
-		serverConn.WriteToUDP(punch, peer.Address) //nolint:errcheck — best-effort
+	data, err := api.NewPeerPingMessage(api.NewSignature(myID)).Serialize()
+	if err != nil {
+		return
+	}
+	sealed, err := peer.sealForPeer(data)
+	if err != nil {
+		return
+	}
+	for range 2 {
+		serverConn.WriteToUDP(sealed, address) //nolint:errcheck — best effort
 		time.Sleep(100 * time.Millisecond)
 	}
 }
 
-// minPeerIDLen returns the min of 8 and len(s), used for safe log truncation.
-func minPeerIDLen(s string) int {
-	if len(s) < 8 {
-		return len(s)
+// sendDirectPong answers a direct ping from a relayed peer on the direct socket
+func (c *Client) sendDirectPong(peerID string, address *net.UDPAddr) error {
+	c.mutex.RLock()
+	peer := c.peers[peerID]
+	serverConn, myID := c.serverConn, c.id
+	c.mutex.RUnlock()
+	if peer == nil || serverConn == nil || !peer.HandshakeDone {
+		return fmt.Errorf("no session with %s", peerID)
 	}
-	return 8
+	data, err := api.NewPeerPongMessage(api.NewSignature(myID)).Serialize()
+	if err != nil {
+		return err
+	}
+	sealed, err := peer.sealForPeer(data)
+	if err != nil {
+		return err
+	}
+	_, err = serverConn.WriteToUDP(sealed, address)
+	return err
+}
+
+func shortPeerID(id string) string {
+	if len(id) > 21 {
+		return id[:21]
+	}
+	return id
+}
+
+// minPeerIDLen returns min(8, len(id)) for log truncation
+func minPeerIDLen(id string) int {
+	return min(8, len(id))
+}
+
+// PeerPath reports how peerID is reached ("direct", "UDP relay" or "TCP relay"),
+// whether that path has carried a pong back, and whether the session is up
+func (c *Client) PeerPath(peerID string) (path string, verified bool, handshakeDone bool) {
+	c.mutex.RLock()
+	defer c.mutex.RUnlock()
+	peer := c.peers[peerID]
+	if peer == nil {
+		return "", false, false
+	}
+	if !peer.ViaTURN {
+		return transportDirect.String(), true, peer.HandshakeDone
+	}
+	return peer.RelayKind.String(), peer.RelayVerified, peer.HandshakeDone
 }

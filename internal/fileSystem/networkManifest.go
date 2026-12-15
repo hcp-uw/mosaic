@@ -533,8 +533,18 @@ func MergeNetworkManifest(local, remote NetworkManifest) (NetworkManifest, bool)
 			fmt.Printf("MergeNetworkManifest: dropping user %d: bad public key\n", userID)
 			continue
 		}
+		// The user ID is derived from the public key, so a peer can't file records
+		// under someone else's ID with its own key
+		if AccountIDFromPublicKey(remoteUser.PublicKey) != userID {
+			fmt.Printf("MergeNetworkManifest: dropping user %d: public key does not match user ID\n", userID)
+			continue
+		}
 
 		localUser := merged.Users[userID]
+		if localUser != nil && len(localUser.PublicKey) > 0 && !bytes.Equal(localUser.PublicKey, remoteUser.PublicKey) {
+			fmt.Printf("MergeNetworkManifest: dropping user %d: public key differs from the pinned key\n", userID)
+			continue
+		}
 		if localUser == nil {
 			localUser = &UserState{
 				UserID:    remoteUser.UserID,
@@ -547,6 +557,9 @@ func MergeNetworkManifest(local, remote NetworkManifest) (NetworkManifest, bool)
 
 		for contentHash, remoteRecord := range remoteUser.Records {
 			if remoteRecord == nil {
+				continue
+			}
+			if contentHash != remoteRecord.ContentHash || !IsValidContentHash(contentHash) {
 				continue
 			}
 			if !verifyRecord(userID, remoteRecord, pub) {
@@ -607,6 +620,13 @@ func GetShardHolders(m NetworkManifest, contentHash string, shardIndex int) []st
 	return loc.Holders[shardIndex]
 }
 
+// Caps on what a peer can add to the shard map, so a hostile manifest can't grow it without bound
+const (
+	maxShardIndex      = 256
+	maxHoldersPerShard = 64
+	maxHolderIDLength  = 128
+)
+
 // mergeShardMaps unions the remote shard map into local. Returns true if any
 // new holder was added.
 func mergeShardMaps(local, remote map[string]*ShardLocations) (map[string]*ShardLocations, bool) {
@@ -615,27 +635,40 @@ func mergeShardMaps(local, remote map[string]*ShardLocations) (map[string]*Shard
 		local = make(map[string]*ShardLocations)
 	}
 	for hash, remoteLoc := range remote {
-		localLoc, ok := local[hash]
-		if !ok {
-			cp := &ShardLocations{Holders: make(map[int][]string)}
-			for idx, ids := range remoteLoc.Holders {
-				cp.Holders[idx] = append([]string(nil), ids...)
-			}
-			local[hash] = cp
-			changed = true
+		if remoteLoc == nil || !IsValidContentHash(hash) {
 			continue
 		}
+		localLoc, ok := local[hash]
+		if !ok {
+			localLoc = &ShardLocations{Holders: make(map[int][]string)}
+		}
+		if localLoc.Holders == nil {
+			localLoc.Holders = make(map[int][]string)
+		}
+		added := false
 		for idx, remoteIDs := range remoteLoc.Holders {
+			if idx < 0 || idx >= maxShardIndex {
+				continue
+			}
 			existing := make(map[string]bool, len(localLoc.Holders[idx]))
 			for _, id := range localLoc.Holders[idx] {
 				existing[id] = true
 			}
 			for _, id := range remoteIDs {
-				if !existing[id] {
-					localLoc.Holders[idx] = append(localLoc.Holders[idx], id)
-					changed = true
+				if len(localLoc.Holders[idx]) >= maxHoldersPerShard {
+					break
 				}
+				if id == "" || len(id) > maxHolderIDLength || existing[id] {
+					continue
+				}
+				existing[id] = true
+				localLoc.Holders[idx] = append(localLoc.Holders[idx], id)
+				added = true
 			}
+		}
+		if added {
+			local[hash] = localLoc
+			changed = true
 		}
 	}
 	return local, changed

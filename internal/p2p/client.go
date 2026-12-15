@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/hcp-uw/mosaic/internal/api"
+	"github.com/hcp-uw/mosaic/internal/turn"
 	quic "github.com/quic-go/quic-go"
 )
 
@@ -27,9 +28,9 @@ type Client struct {
 	accountPubDER []byte // PKIX DER of accountPriv's public key
 	serverAddr       *net.UDPAddr
 	serverConn       *net.UDPConn
-	turnAddr         string // TURN server "host:port", empty = disabled
-	turnUsername     string
-	turnPassword     string
+	turnAddr         string // UDP relay "host:port", empty = disabled
+	turnRelay        *turn.Client // shared relay allocation, nil until allocated
+	turnDialMu       sync.Mutex   // one allocation attempt at a time
 	state            ClientState
 	peers            map[string]*PeerInfo
 	mutex            sync.RWMutex
@@ -78,9 +79,7 @@ type Client struct {
 // ClientConfig holds client configuration
 type ClientConfig struct {
 	ServerAddress    string
-	TURNAddress      string // optional — empty disables TURN fallback
-	TURNUsername     string
-	TURNPassword     string
+	TURNAddress      string // optional — empty disables the UDP relay fallback
 	TCPRelayAddress  string // optional — TCP relay fallback for UDP-blocked networks
 	NodeID           string // optional — stable per-machine ID for STUN queue-position persistence
 	AccountPrivKey   *ecdsa.PrivateKey // account signing key (required to join — signs the handshake)
@@ -90,12 +89,10 @@ type ClientConfig struct {
 }
 
 // DefaultClientConfig returns default client configuration with TURN fallback enabled.
-func DefaultClientConfig(serverAddr, turnAddr, turnUsername, turnPassword string) *ClientConfig {
+func DefaultClientConfig(serverAddr, turnAddr string) *ClientConfig {
 	return &ClientConfig{
 		ServerAddress:  serverAddr,
 		TURNAddress:    turnAddr,
-		TURNUsername:   turnUsername,
-		TURNPassword:   turnPassword,
 		PingInterval:   10 * time.Second,
 		ConnectTimeout: 30 * time.Second,
 	}
@@ -117,8 +114,6 @@ func NewClient(config *ClientConfig) (*Client, error) {
 	return &Client{
 		serverAddr:       serverAddr,
 		turnAddr:         config.TURNAddress,
-		turnUsername:     config.TURNUsername,
-		turnPassword:     config.TURNPassword,
 		tcpRelayAddr:     config.TCPRelayAddress,
 		nodeID:           config.NodeID,
 		accountPriv:      config.AccountPrivKey,
@@ -272,7 +267,7 @@ func (c *Client) handleMessages() {
 		if fromAddr.String() == c.serverAddr.String() {
 			c.processServerMessage(msg)
 		} else {
-			c.processPeerMessage(msg, fromAddr, true)
+			c.processPeerMessage(msg, fromAddr, transportDirect)
 		}
 	}
 }
@@ -360,9 +355,20 @@ func (c *Client) completeHandshake(msg *api.Message, peer *PeerInfo) {
 	peer.StunNodeID = d.NodeID
 	peer.AccountPubKey = d.AccountPubKey // verified above — this session is bound to this account
 	peerID := peer.ID
+	relayed := peer.ViaTURN
+	if relayed {
+		// A direct QUIC dial can't get through the NAT that forced us onto the relay,
+		// and callers would otherwise wait on it
+		peer.QUICPort = 0
+	}
 	c.mutex.Unlock()
 
 	fmt.Printf("[P2P] Session established with peer %s\n", peerID)
+	if relayed {
+		// The ping sent with our HandshakeInit can be answered before the peer has
+		// the session key, so ping again now to verify the relay before the next tick
+		go c.sendPeerPing(peerID) //nolint:errcheck
+	}
 	c.notifyHandshakeDone(peerID)
 
 	// Both sides attempt to dial QUIC. When one peer is behind NAT, only the
@@ -370,7 +376,7 @@ func (c *Client) completeHandshake(msg *api.Message, peer *PeerInfo) {
 	// peer's incoming dial hits the NAT-side's LOCAL port and fails silently.
 	// When both peers have public IPs both dials succeed, but the first-wins
 	// guard in dialQUICToPeer and quicConnAccept prevents duplicate connections.
-	if d.QUICPort > 0 {
+	if d.QUICPort > 0 && !relayed {
 		go c.dialQUICToPeer(peerID)
 	}
 }
@@ -402,8 +408,19 @@ func (c *Client) plaintextAllowed(msg *api.Message) bool {
 	}
 }
 
+// carriesAccountKeyAsSender reports message types whose Sign.PubKey is the account key, not the P2P ID
+func carriesAccountKeyAsSender(messageType api.MessageType) bool {
+	switch messageType {
+	case api.IdentityAnnounce, api.IdentityChallenge, api.IdentityResponse:
+		return true
+	default:
+		return false
+	}
+}
+
 // processPeerMessage processes a message from a peer
-func (c *Client) processPeerMessage(data []byte, fromAddr *net.UDPAddr, direct bool) {
+func (c *Client) processPeerMessage(data []byte, fromAddr *net.UDPAddr, via transport) {
+	direct := via == transportDirect
 	// Filter out STUN punch packets — just discard silently.
 	if string(data) == "STUN_PUNCH" {
 		return
@@ -416,6 +433,7 @@ func (c *Client) processPeerMessage(data []byte, fromAddr *net.UDPAddr, direct b
 	// frames must be authenticated, otherwise anyone able to send UDP to this port
 	// could inject them (spoofed NodeLeave, ShardRequest, ShardDelete, etc.).
 	authenticated := false
+	sessionPeerID := ""
 
 	// Decrypt session-encrypted frame (magic byte 0x02).
 	// Try the peer by source address first; if that fails (e.g. message arrived
@@ -423,12 +441,13 @@ func (c *Client) processPeerMessage(data []byte, fromAddr *net.UDPAddr, direct b
 	// fall back to trying every peer with a completed handshake. AES-256-GCM
 	// authentication makes false positives cryptographically impossible.
 	if len(data) > 0 && data[0] == sessionEncryptedMagic {
-		inner, ok := c.decryptFromAnyPeer(data, fromAddr)
+		inner, peerID, ok := c.decryptFromAnyPeer(data, fromAddr)
 		if !ok {
 			return
 		}
 		data = inner
 		authenticated = true
+		sessionPeerID = peerID
 	}
 
 	// Binary shard frames start with 0x01 (checked after potential decryption).
@@ -447,6 +466,12 @@ func (c *Client) processPeerMessage(data []byte, fromAddr *net.UDPAddr, direct b
 		if !authenticated && !c.plaintextAllowed(msg) {
 			return // must-be-authenticated control message arrived in the clear — drop
 		}
+		// A peer may only speak as itself, otherwise it could send NodeLeave or
+		// ShardRequest on behalf of another peer. Identity messages carry the account
+		// key in that field instead and are checked by their own signatures
+		if authenticated && msg.Sign.PubKey != sessionPeerID && !carriesAccountKeyAsSender(msg.Type) {
+			return
+		}
 		switch msg.Type {
 		case api.PeerPing:
 			// Update peer address to actual source so subsequent sends (pong,
@@ -454,10 +479,20 @@ func (c *Client) processPeerMessage(data []byte, fromAddr *net.UDPAddr, direct b
 			// external port differs from the STUN-reported address.
 			if fromAddr != nil {
 				c.mutex.Lock()
-				if peer, ok := c.peers[msg.Sign.PubKey]; ok && !peer.ViaTURN {
+				peer, ok := c.peers[msg.Sign.PubKey]
+				relayedPeer := ok && peer.ViaTURN
+				// An authenticated direct ping from a relayed peer shows its real
+				// mapping toward us, so our own promotion pings should go there
+				if ok && (!peer.ViaTURN || (direct && authenticated)) {
 					peer.Address = fromAddr
 				}
 				c.mutex.Unlock()
+				// A relayed peer probing for a direct path: answer on the direct socket
+				// so its promotion check sees the pong arrive direct
+				if relayedPeer && direct && authenticated {
+					c.sendDirectPong(msg.Sign.PubKey, fromAddr) //nolint:errcheck
+					return
+				}
 			}
 			c.sendPeerPong(msg.Sign.PubKey)
 			return
@@ -466,12 +501,18 @@ func (c *Client) processPeerMessage(data []byte, fromAddr *net.UDPAddr, direct b
 			c.mutex.Lock()
 			if peer, ok := c.peers[msg.Sign.PubKey]; ok {
 				peer.LastPeerPong = time.Now()
+				if peer.ViaTURN && via == peer.RelayKind && !peer.RelayVerified {
+					peer.RelayVerified = true
+					fmt.Printf("[%s] path to %s verified\n", via, shortPeerID(peer.ID))
+				}
 				if direct && peer.ViaTURN {
 					// Pong arrived on the direct UDP socket while the peer was
 					// relay-relayed — hole-punch succeeded, promote back.
 					oldConn = peer.Conn
 					peer.Conn = c.serverConn
 					peer.ViaTURN = false
+					peer.RelayKind = transportDirect
+					peer.RelayVerified = false
 					if fromAddr != nil {
 						peer.Address = fromAddr
 					}
@@ -740,12 +781,20 @@ func (c *Client) processMessage(msg *api.Message) {
 		}
 
 		c.mutex.Lock()
+		idChanged := c.id != data.ID
 		c.id = data.ID
 		c.queuePosition = data.QueuePosition
 		ch := c.registrationDone
 		c.registrationDone = nil // signal only once
 		hasRelayAddr := c.tcpRelayAddr != ""
 		c.mutex.Unlock()
+
+		// Allocate on the UDP relay right away so peers relaying to us find us there.
+		// A new STUN ID means the old allocation is under the wrong name
+		if idChanged {
+			c.closeTURN()
+		}
+		go c.startTURN()
 
 		// Connect to TCP relay eagerly so both peers are always registered.
 		// This ensures the relay can route to us even before direct UDP fails.
@@ -756,19 +805,6 @@ func (c *Client) processMessage(msg *api.Message) {
 		if ch != nil {
 			ch <- nil
 		}
-
-	case api.TURNRelayAddr:
-		// The STUN server forwarded the initiator peer's relay server address.
-		// Dial the relay server from our side so the server can match both ends
-		// by peer ID and begin bidirectional forwarding.
-		d, err := msg.GetTURNRelayAddrData()
-		if err != nil {
-			return
-		}
-		peerID := msg.Sign.PubKey
-		fmt.Printf("[TURN] peer %s relay server → %s; connecting as follower\n",
-			peerID[:minPeerIDLen(peerID)], d.RelayAddr)
-		go c.connectAsRelayFollower(peerID, d.RelayAddr)
 
 	default:
 		c.notifyError(fmt.Errorf("unknown message type: %s", msg.Type))

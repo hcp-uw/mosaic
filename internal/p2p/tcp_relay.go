@@ -9,7 +9,7 @@ Flow:
  2. tickPeerPings detects a peer that has never ponged (or whose TURN setup
     failed) and calls ConnectViaTCPRelay.
  3. ConnectViaTCPRelay sets peer.Conn to a tcpRelayPacketConn and peer.ViaTURN
-    to true (reuses the flag so ping/pong don't overwrite peer.Address).
+    to true with RelayKind = transportTCPRelay.
  4. A shared read goroutine (handleTCPRelayMessages) reads all incoming frames
     from the TCP relay and routes each to processPeerMessage — the rest of the
     stack sees no difference from the TURN path.
@@ -225,25 +225,9 @@ func (c *Client) handleTCPRelayMessages(relay *sharedTCPRelay) {
 		msg := make([]byte, dataLen)
 		copy(msg, dataBuf[:dataLen])
 		senderID := string(senderBytes)
-		c.maybeActivateRelayForSender(senderID)
-		c.processPeerMessage(msg, nil, false)
+		c.activateRelayForSender(senderID, transportTCPRelay)
+		c.processPeerMessage(msg, nil, transportTCPRelay)
 	}
-}
-
-// maybeActivateRelayForSender switches the named peer's Conn to the TCP relay
-// path if it isn't already relayed. Called whenever a message arrives from
-// that peer via the relay so the return path also uses relay (bidirectional).
-func (c *Client) maybeActivateRelayForSender(senderID string) {
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
-	peer, ok := c.peers[senderID]
-	if !ok || peer == nil || peer.ViaTURN || c.tcpRelay == nil {
-		return
-	}
-	peer.Conn = &tcpRelayPacketConn{relay: c.tcpRelay, peerID: senderID}
-	peer.ViaTURN = true
-	peer.LastPeerPong = time.Now()
-	fmt.Printf("[TCPRelay] Auto-switched to relay for sender %s\n", senderID[:min(8, len(senderID))])
 }
 
 // ConnectViaTCPRelay sets up the TCP relay path for peerID.
@@ -253,23 +237,16 @@ func (c *Client) ConnectViaTCPRelay(peerID string) error {
 	if err := c.connectTCPRelay(); err != nil {
 		return fmt.Errorf("tcp relay connect: %w", err)
 	}
-
-	c.mutex.Lock()
-	peer, ok := c.peers[peerID]
-	if !ok || peer == nil {
-		c.mutex.Unlock()
-		return fmt.Errorf("tcp relay: peer %s not found", peerID)
-	}
-	if peer.ViaTURN {
-		c.mutex.Unlock()
-		return nil // already relayed (TURN or TCP)
-	}
+	c.mutex.RLock()
 	relay := c.tcpRelay
-	peer.Conn = &tcpRelayPacketConn{relay: relay, peerID: peerID}
-	peer.ViaTURN = true // reuse flag: prevents ping/pong from overwriting peer.Address
-	peer.LastPeerPong = time.Now()
-	c.mutex.Unlock()
-
-	fmt.Printf("[TCPRelay] Relay active for peer %s\n", peerID[:min(8, len(peerID))])
+	c.mutex.RUnlock()
+	if relay == nil {
+		return fmt.Errorf("tcp relay: connection dropped")
+	}
+	if !c.switchPeerToRelay(peerID, &tcpRelayPacketConn{relay: relay, peerID: peerID}, transportTCPRelay) {
+		return nil
+	}
+	fmt.Printf("[TCPRelay] Relay active for peer %s\n", shortPeerID(peerID))
+	c.kickRelayedPeer(peerID)
 	return nil
 }

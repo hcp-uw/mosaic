@@ -25,7 +25,13 @@ type PeerInfo struct {
 	ID           string
 	IsLeader     bool      // true when this peer is the network leader
 	LastPeerPong time.Time
-	ViaTURN      bool // true when Conn routes through the TURN relay
+	ViaTURN      bool // true when Conn goes through a relay (UDP TURN or TCP), RelayKind says which
+
+	// Relay bookkeeping. RelayVerified flips once a pong comes back over the relay,
+	// an unverified UDP relay falls through to the TCP relay after relayVerifyTimeout
+	RelayKind      transport
+	RelayStartedAt time.Time
+	RelayVerified  bool
 
 	// Session encryption — set after X25519 handshake completes.
 	SessionKey       [32]byte
@@ -97,13 +103,14 @@ func (peer *PeerInfo) openFromPeer(frame []byte) ([]byte, error) {
 // completed handshake. The second path handles TURN relay scenarios where the
 // packet's source address is the relay server rather than the peer's real IP.
 // AES-256-GCM authentication makes false positives cryptographically impossible.
-func (c *Client) decryptFromAnyPeer(data []byte, fromAddr *net.UDPAddr) ([]byte, bool) {
+// It also returns the ID of the peer whose session key opened the frame.
+func (c *Client) decryptFromAnyPeer(data []byte, fromAddr *net.UDPAddr) ([]byte, string, bool) {
 	// Fast path: peer found by source address.
 	sender := c.getPeerByAddr(fromAddr)
 	if sender != nil && sender.HandshakeDone {
 		inner, err := sender.openFromPeer(data)
 		if err == nil {
-			return inner, true
+			return inner, sender.ID, true
 		}
 	}
 
@@ -120,10 +127,10 @@ func (c *Client) decryptFromAnyPeer(data []byte, fromAddr *net.UDPAddr) ([]byte,
 	for _, p := range peers {
 		inner, err := p.openFromPeer(data)
 		if err == nil {
-			return inner, true
+			return inner, p.ID, true
 		}
 	}
-	return nil, false
+	return nil, "", false
 }
 
 // writeToPeer serializes msg, encrypts it if the handshake is done, and sends it.

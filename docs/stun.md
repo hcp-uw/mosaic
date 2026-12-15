@@ -19,28 +19,65 @@ After pairing, all file transfer, manifest sync, and peer ping/pong go directly 
 
 ## NAT Traversal Fallback Chain
 
-Direct hole-punching works for most NAT configurations, but fails in two specific cases: symmetric NAT (where the router assigns a different external port for each destination) and networks that block UDP entirely. Mosaic falls back to a TLS TCP relay for both:
+Direct hole-punching works for most NAT configurations, but fails in two specific cases: symmetric NAT on both sides (each router picks a different external port per destination, so neither side can predict the other's port) and networks that block UDP entirely. Mosaic falls back in three tiers, driven by `tickPeerPings` in `internal/p2p/connection_handler.go`:
 
 | Tier | Mechanism | When it activates | What it survives |
 |------|-----------|-------------------|-----------------|
-| 1 | **Direct UDP** (hole-punch via STUN) | Immediately on peer assignment | Most NAT types |
-| 2 | **TCP relay** (TLS, port 443) | After ~15s with no direct pong | Symmetric NAT + networks that block all UDP |
+| 1 | **Direct UDP** (hole-punch via STUN) | Immediately on peer assignment | Most NAT types, including symmetric NAT against a cone or public peer |
+| 2 | **UDP relay** (`mosaic-turn`, port 3479) | No direct pong for `directTimeout` (15s) | Symmetric NAT on both sides, as long as UDP gets out |
+| 3 | **TCP relay** (TLS, port 443) | UDP relay unavailable, the peer has no allocation there, or the relay stays unverified for `relayVerifyTimeout` (8s) | Networks that block all UDP |
 
-> **TURN (UDP relay, port 3479) is currently disabled** (`DefaultTURNServer = ""` in `internal/cli/shared/paths.go`). The UDP TURN tier had unresolved stability issues — notably, a half-open TURN session (the relay-server dial succeeds but the peer never connects through it) marks the peer `ViaTURN` and blocks the fall-through to the TCP relay, causing the peer to be evicted rather than relayed. The TCP relay on 443 is the reliable single fallback. A `mosaic-turn` server may still be deployed, but the client does not dial it until TURN is verified stable end-to-end and re-enabled.
+A relay only counts as working once a pong comes back over it (`PeerInfo.RelayVerified`). The old TURN implementation marked a peer relayed as soon as the relay dial succeeded, so a half-open session blocked the fall-through to TCP and the peer was evicted. That can't happen now: an unverified UDP relay always drops to TCP.
+
+A relayed peer is not stuck there. Every ping tick, `tryPromoteToDirectUDP` sends an encrypted ping straight to the peer's last known address. If a pong comes back directly, the peer moves back to direct UDP and QUIC.
+
+A relayed session takes about 20s to come up (`directTimeout` rounded up to the 10s ping tick). Direct sessions come up in under 2s.
 
 ### Tier 1 — Direct UDP
 
 STUN exchanges each peer's public IP:port. Both sides send UDP punch packets simultaneously to open holes in their routers, then communicate directly. The STUN server is not involved in data transfer after this point.
 
-### Tier 2 — TCP relay (TLS)
+Two Linux-based NATs can fail to punch even when both preserve ports: the first unsolicited packet leaves a conntrack entry on the other router, which then remaps its host's outbound port. The punches have to cross in flight. When they don't, the UDP relay covers the gap and promotion recovers the direct path later. A low-TTL first punch would fix this at the source; it is not implemented.
 
-If no direct pong arrives within ~15 seconds (two missed ping cycles, one full cycle before the 30s peer-eviction timeout), the client falls through to the TCP relay. The TCP relay listens on port 443 with TLS — firewalls almost universally allow outbound TCP 443, treating it as normal HTTPS traffic, so this tier survives both symmetric NAT and networks that block UDP entirely. The client's relay address (`DefaultTCPRelayServer`) must match `mosaic-stun`'s `-relay-port` (default 443).
+### Tier 2 — UDP relay
 
-The relay payload is not inspected by the server. All peer-to-peer data is AES-256-GCM encrypted via the X25519 session key before it touches the relay, so the relay server can only see peer IDs and packet sizes, not content. `InsecureSkipVerify` is used on the TLS connection because the relay cert is self-signed — this is safe given the end-to-end encryption above it.
+The relay lives in `internal/turn` (server and client) and `cmd/mosaic-turn`. The P2P side is `internal/p2p/turn.go`. It is a custom protocol, not RFC 5766 TURN.
+
+Every node holds **one allocation**, keyed by its P2P ID, made as soon as STUN registration succeeds (`startTURN`). Allocating eagerly means the receiving side is reachable through the relay before anyone needs it. The client refreshes every 15s and reallocates immediately if the server says the allocation is gone (for example after a server restart).
+
+Frames are `['M' 'T'][op][body]`, one per datagram:
+
+| Op | Direction | Body | Meaning |
+|---|---|---|---|
+| `ALLOCATE` | client → server | `[idLen u8][id][cookie 0 or 16]` | Claim an ID. The first try has no cookie. |
+| `CHALLENGE` | server → client | `[cookie 16]` | Stateless HMAC cookie bound to source IP:port, ID and a 30s window |
+| `ALLOCATED` | server → client | `[token 16]` | Secret token for this allocation |
+| `REFRESH` / `REFRESHED` | both | `[token 16]` / empty | Keepalive |
+| `SEND` | client → server | `[token 16][targetLen u8][target][payload]` | Relay to a peer ID |
+| `DATA` | server → client | `[senderLen u8][sender][payload]` | Relayed frame, sender vouched for by the server |
+| `ERROR` | server → client | `[code u8][idLen u8][id]` | `TargetUnknown`, `IDTaken`, `NoAllocation`, `AllocationLimit` |
+
+Design points and why:
+
+- **Cookie round trip.** A spoofed source IP can't complete the challenge, so it can't claim someone else's ID.
+- **Token on every SEND.** The server identifies the sender by token, not by a sender field or a source address. A NAT rebinding just moves the allocation to the new address.
+- **Immediate `TargetUnknown`.** If the target has no allocation (its UDP to the relay is blocked), the sender learns in one round trip and drops to the TCP relay instead of waiting out `relayVerifyTimeout`. At most one per 500ms per sender.
+- **One read loop on the server.** Frames are forwarded in the order they arrive. The old server spawned a goroutine per packet and reordered them.
+- **Limits** (`ServerConfig` in `internal/turn/server.go`): 10 allocations per IP, a token bucket of 8 MB/s with a 16 MB burst per allocation, and 60s idle expiry. `-no-rate-limit` lifts the per-IP cap for local testing.
+
+When a peer switches onto either relay, `kickRelayedPeer` resends `HandshakeInit` and a ping over it every tick until the session is up. Without this, two peers whose direct `HandshakeInit` was lost could never form a session over a relay. QUIC is not dialed toward relayed peers, since that dial can't get through.
+
+The UDP relay is configured by `DefaultTURNServer` in `internal/cli/shared/paths.go` and can be overridden with `MOSAIC_TURN_SERVER` (`off` disables it). If the relay can't be reached, the client retries every 30s and uses the TCP relay meanwhile.
+
+### Tier 3 — TCP relay (TLS)
+
+The TCP relay listens on port 443 with TLS — firewalls almost universally allow outbound TCP 443, treating it as normal HTTPS traffic, so this tier survives networks that block UDP entirely. The client's relay address (`DefaultTCPRelayServer`, overridable with `MOSAIC_TCP_RELAY_SERVER`) must match `mosaic-stun`'s `-relay-port` (default 443).
+
+Neither relay inspects payloads. All peer-to-peer data is AES-256-GCM encrypted via the X25519 session key before it touches a relay, so the relay server can only see peer IDs and packet sizes, not content. `InsecureSkipVerify` is used on the TLS connection because the relay cert is self-signed — this is safe given the end-to-end encryption above it.
 
 ### Why not just always use the TCP relay?
 
-The TCP relay is registered at STUN connection time (so the server can forward inbound messages immediately), but the peer's traffic path is only switched to TCP relay when direct UDP fails. Direct UDP is preferred because:
+Both relays are registered at STUN connection time (so the server can forward inbound messages immediately), but a peer's traffic path only switches to a relay when direct UDP fails. Direct UDP is preferred because:
 
 - Lower latency — no relay hop
 - Lower server cost — relay traffic is bandwidth the server has to pay for
@@ -250,7 +287,9 @@ go run ./cmd/mosaic-stun --no-rate-limit
 | Member queue position preserved across STUN restart | ✅ Persisted per `nodeID`; a returning member reclaims its original position |
 | Mesh formation robustness | ✅ STUN distributes the full roster directly, so the mesh forms even if the leader dies mid-formation |
 | P2P data transport security | ✅ AES-256-GCM session key derived via X25519 (ephemeral Diffie-Hellman); all peer messages encrypted |
-| TURN relay payload security | ✅ Relay only sees AES-256-GCM ciphertext — encryption happens before the relay layer |
+| UDP relay payload security | ✅ Relay only sees AES-256-GCM ciphertext — encryption happens before the relay layer |
+| UDP relay ID hijacking | ✅ Allocation needs a cookie bound to the source address, and every SEND carries a secret per-allocation token |
+| UDP relay abuse | ✅ 10 allocations per IP, 8 MB/s per allocation (16 MB burst), 60s idle expiry |
 | TCP relay payload security | ✅ TLS transport + AES-256-GCM payload encrypted end-to-end |
 | STUN control channel | ⚠️ Plain UDP — registration and ping messages to the STUN server are unencrypted JSON (no file data, only IP:port pairs) |
 | Control-message injection | ✅ Post-handshake control messages and shard frames must arrive inside the AES-256-GCM session envelope; plaintext is accepted only for the handshake bootstrap and pre-session pings, so spoofed `NodeLeave`/`ShardRequest`/`ShardDelete`/etc. are dropped |

@@ -62,6 +62,9 @@ func DeleteFile(req protocol.DeleteFileRequest) protocol.DeleteFileResponse {
 	fmt.Println("Daemon: handling delete for", req.FilePath)
 
 	filename := removePath(req.FilePath)
+	if !filesystem.IsSafeFileName(filename) {
+		return protocol.DeleteFileResponse{Success: false, Details: "invalid file name", FileName: filename}
+	}
 
 	mosaicDir := shared.MosaicDir()
 	// Remove the stub (if it exists — cached files won't have one).

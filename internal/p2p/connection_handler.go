@@ -89,16 +89,19 @@ func (c *Client) tickStunPing(state ClientState) {
 	}
 }
 
-// tickPeerPings sends a ping to every connected peer and evicts any that have
-// timed out. If the evicted peer was the network leader, triggers STUN re-registration.
+// tickPeerPings pings every peer, evicts the ones that timed out, and walks the
+// fallback ladder: direct, then the UDP relay, then the TCP relay. A relay that
+// hasn't carried a pong back yet gets our HandshakeInit again, and a UDP relay
+// that stays unverified past relayVerifyTimeout drops to TCP
 func (c *Client) tickPeerPings(state ClientState) {
 	c.mutex.Lock()
 	now := time.Now()
 	var toSend []*PeerInfo
 	deadLeaderFound := false
-	var turnFallbackIDs []string    // peers to try TURN for (direct timed out)
-	var tcpRelayFallbackIDs []string // peers to try TCP relay for (TURN unavailable/failed)
-	var stunRetryIDs []string       // TURN peers to attempt STUN promotion for
+	var turnFallbackIDs []string     // direct timed out, try the UDP relay
+	var tcpRelayFallbackIDs []string // UDP relay missing or unverified, try TCP
+	var handshakeRetryIDs []string   // relayed but the session isn't up yet
+	var promotionIDs []string        // relayed peers to punch toward again
 	hasTURN := c.turnAddr != ""
 	hasTCPRelay := c.tcpRelayAddr != ""
 
@@ -119,20 +122,21 @@ func (c *Client) tickPeerPings(state ClientState) {
 			continue
 		}
 
-		// If a direct peer hasn't ponged within the fallback window, try TURN
-		// (if configured) or TCP relay (if TURN is not configured).
-		if !peer.ViaTURN && (forceTURN || staleness > turnFallbackTimeout) {
+		switch {
+		case !peer.ViaTURN && staleness > directTimeout:
 			if hasTURN {
 				turnFallbackIDs = append(turnFallbackIDs, id)
 			} else if hasTCPRelay {
 				tcpRelayFallbackIDs = append(tcpRelayFallbackIDs, id)
 			}
+		case peer.ViaTURN && peer.RelayKind == transportTURN && !peer.RelayVerified &&
+			now.Sub(peer.RelayStartedAt) > relayVerifyTimeout && hasTCPRelay:
+			tcpRelayFallbackIDs = append(tcpRelayFallbackIDs, id)
+		case peer.ViaTURN && !peer.HandshakeDone:
+			handshakeRetryIDs = append(handshakeRetryIDs, id)
 		}
-
-		// Periodically retry STUN hole-punch for TURN-relayed peers so they
-		// can be promoted back to direct UDP when network conditions improve.
-		if peer.ViaTURN {
-			stunRetryIDs = append(stunRetryIDs, id)
+		if peer.ViaTURN && peer.RelayVerified {
+			promotionIDs = append(promotionIDs, id)
 		}
 
 		toSend = append(toSend, peer)
@@ -147,37 +151,25 @@ func (c *Client) tickPeerPings(state ClientState) {
 		c.writeToPeer(peer, msg) //nolint:errcheck — best-effort
 	}
 
-	// TURN fallback: direct hole-punch timed out, TURN is configured.
-	// If TURN also fails (e.g. the network blocks UDP entirely), chain to TCP relay.
 	for _, id := range turnFallbackIDs {
 		go func(peerID string) {
 			if err := c.ConnectViaTURN(peerID); err != nil {
-				c.notifyError(fmt.Errorf("TURN fallback failed for %s: %w", peerID, err))
-				if hasTCPRelay {
-					if err2 := c.ConnectViaTCPRelay(peerID); err2 != nil {
-						c.notifyError(fmt.Errorf("TCP relay fallback also failed for %s: %w", peerID, err2))
-					}
-				}
+				c.notifyError(fmt.Errorf("UDP relay unavailable for %s: %w", peerID, err))
+				c.fallBackToTCPRelay(peerID)
 			}
 		}(id)
 	}
-
-	// TCP relay fallback: direct UDP timed out and TURN is not configured.
-	// Used on networks that block all UDP (e.g. university WiFi).
 	for _, id := range tcpRelayFallbackIDs {
 		go func(peerID string) {
-			if err := c.ConnectViaTCPRelay(peerID); err != nil {
-				c.notifyError(fmt.Errorf("TCP relay fallback failed for %s: %w", peerID, err))
-			}
+			fmt.Printf("[P2P] %s unreachable over UDP — trying TCP relay\n", shortPeerID(peerID))
+			c.fallBackToTCPRelay(peerID)
 		}(id)
 	}
-
-	// STUN promotion attempts for existing TURN connections.
-	// Disabled when forceTURN is set — we want to stay on TURN for testing.
-	if !forceTURN {
-		for _, id := range stunRetryIDs {
-			go c.tryPromoteToDirectUDP(id)
-		}
+	for _, id := range handshakeRetryIDs {
+		go c.kickRelayedPeer(id)
+	}
+	for _, id := range promotionIDs {
+		go c.tryPromoteToDirectUDP(id)
 	}
 
 	// A member whose leader just died re-registers with STUN.

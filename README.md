@@ -47,7 +47,7 @@ There is no central server that holds your files. The only server Mosaic has is 
                                          │ UDP
                              ┌───────────▼───────────┐
                              │     STUN/TURN Server  │
-                             │  (hole punching only) │
+                             │ (hole punching+relay) │
                              └───────────┬───────────┘
                                          │
                             ┌────────────▼───────────┐

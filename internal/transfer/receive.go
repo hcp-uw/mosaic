@@ -3,6 +3,7 @@ package transfer
 import (
 	"context"
 	"fmt"
+	filesystem "github.com/hcp-uw/mosaic/internal/fileSystem"
 	"os"
 	"path/filepath"
 	"time"
@@ -261,7 +262,16 @@ func autoReconstruct(asm *shardAssembly) {
 			fileSize = m.FileSize
 		}
 	}
+	// Local meta is written by the owner, so it wins over the name a peer put in the frame
+	if m := FindShardMetaByHash(asm.fileHash); m != nil && m.FileName != "" {
+		fileName = m.FileName
+	}
 	if fileName == "" || fileSize == 0 {
+		reconstructed.Delete(asm.fileHash)
+		return
+	}
+	if !filesystem.IsSafeFileName(fileName) {
+		fmt.Printf("[Transfer] Reconstruct: refusing unsafe file name %q\n", fileName)
 		reconstructed.Delete(asm.fileHash)
 		return
 	}
@@ -352,6 +362,9 @@ func autoReconstruct(asm *shardAssembly) {
 // now present. fileName, fileSize, totalDataShards, and totalShards must come
 // from the network manifest entry for this file.
 func StoreShardData(fileHash, fileName string, fileSize, shardIndex, totalDataShards, totalShards int, data []byte) {
+	if !filesystem.IsValidContentHash(fileHash) || shardIndex < 0 || shardIndex >= totalShards {
+		return
+	}
 	shardDir := filepath.Join(ShardsDir(), fileHash)
 	if err := os.MkdirAll(shardDir, 0755); err != nil {
 		fmt.Printf("[Transfer] StoreShardData: cannot create shard dir: %v\n", err)

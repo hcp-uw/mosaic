@@ -3,10 +3,12 @@ package daemon
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/hcp-uw/mosaic/internal/cli/protocol"
 	"github.com/hcp-uw/mosaic/internal/cli/shared"
@@ -15,11 +17,39 @@ import (
 	"github.com/hcp-uw/mosaic/internal/transfer"
 )
 
-func httpPort() string {
+// httpListenAddress binds loopback only, the API has no auth and must never be reachable from the LAN
+func httpListenAddress() string {
 	if p := os.Getenv("MOSAIC_HTTP_PORT"); p != "" {
-		return ":" + p
+		return "127.0.0.1:" + p
 	}
-	return ":7777"
+	return "127.0.0.1:7777"
+}
+
+// maxRequestBodyBytes caps JSON bodies, the largest legit one is a rename
+const maxRequestBodyBytes = 64 * 1024
+
+// localOnly rejects requests a web page could make. Browsers always send Origin on
+// cross-site POST/DELETE, and a DNS rebinding attack shows up as a foreign Host header.
+// The menu bar app, Finder extension and CLI send neither
+func localOnly(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := r.Host
+		if hostname, _, err := net.SplitHostPort(host); err == nil {
+			host = hostname
+		}
+		if host != "localhost" && host != "127.0.0.1" && host != "::1" {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		if r.Header.Get("Origin") != "" || r.Header.Get("Sec-Fetch-Site") == "cross-site" {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "no-store")
+		next.ServeHTTP(w, r)
+	})
 }
 
 // FileWithStatus extends file info with a sync-status field for the Finder badge.
@@ -49,9 +79,17 @@ func StartHTTPServer() error {
 	mux.HandleFunc("/cancel-op", handleCancelOp)
 	mux.HandleFunc("/network-status", handleNetworkStatus)
 
-	port := httpPort()
-	fmt.Println("HTTP API listening on", port)
-	return http.ListenAndServe(port, mux)
+	address := httpListenAddress()
+	fmt.Println("HTTP API listening on", address)
+	server := &http.Server{
+		Addr:              address,
+		Handler:           localOnly(mux),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    16 * 1024,
+	}
+	return server.ListenAndServe()
 }
 
 // GET /upload-progress — returns current shard dispatch counts for the active upload.

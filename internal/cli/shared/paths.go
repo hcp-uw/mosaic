@@ -19,17 +19,10 @@ const (
 	// Change this one constant if the droplet IP or port ever changes.
 	DefaultSTUNServer = DefaultServerIP + ":3478"
 
-	// DefaultTURNServer is the TURN (UDP relay) address — same droplet, port 3479.
-	// Intentionally disabled: the UDP TURN tier had unresolved stability issues, and
-	// a half-open TURN session (relay-server dial succeeds but the peer never connects
-	// through it) marks the peer ViaTURN and blocks fall-through to the TCP relay.
-	// The TCP relay below is the reliable fallback. Re-enable only once TURN is
-	// verified stable end-to-end: DefaultTURNServer = DefaultServerIP + ":3479".
-	DefaultTURNServer = ""
-
-	// TURNUsername and TURNPassword are the shared credentials for the relay.
-	TURNUsername = "mosaic"
-	TURNPassword = "mosaic-turn"
+	// DefaultTURNServer is the UDP relay (cmd/mosaic-turn), same droplet, port 3479.
+	// Peers fall back to it when hole punching fails, and to the TCP relay below
+	// when UDP is blocked. Set to "" to skip straight to the TCP relay
+	DefaultTURNServer = DefaultServerIP + ":3479"
 
 	// DefaultTCPRelayServer is the TCP relay address — same droplet, port 443 (TLS).
 	// This is the fallback when direct UDP hole-punching fails (symmetric NAT) or UDP

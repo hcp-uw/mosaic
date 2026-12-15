@@ -4,6 +4,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"strings"
 	"testing"
 )
 
@@ -15,6 +16,22 @@ func makeTestKeyPair(t *testing.T) UserKeyPair {
 		t.Fatalf("generate key: %v", err)
 	}
 	return UserKeyPair{Private: priv, Public: &priv.PublicKey}
+}
+
+// Content hashes in the shape the merge accepts
+var (
+	hashA = strings.Repeat("a", 64)
+	hashB = strings.Repeat("b", 64)
+)
+
+// testAccountID returns the user ID the merge expects for kp
+func testAccountID(t *testing.T, kp UserKeyPair) int {
+	t.Helper()
+	publicKeyDER, err := PublicKeyBytes(kp.Public)
+	if err != nil {
+		t.Fatalf("marshal public key: %v", err)
+	}
+	return AccountIDFromPublicKey(publicKeyDER)
 }
 
 func testFile(name, contentHash string) NetworkFileEntry {
@@ -185,36 +202,38 @@ func TestVerifyRecord_TamperedSignature(t *testing.T) {
 
 func TestMerge_NewUserFromRemote(t *testing.T) {
 	kp := makeTestKeyPair(t)
+	userID := testAccountID(t, kp)
 	local := emptyManifest()
 	remote := emptyManifest()
-	RecordFileAdd(&remote, 42, "bob", testFile("a.txt", "hash-a"), kp)
+	RecordFileAdd(&remote, userID, "bob", testFile("a.txt", hashA), kp)
 
 	merged, changed := MergeNetworkManifest(local, remote)
 	if !changed {
 		t.Fatal("expected changed=true when a new user is merged in")
 	}
-	if !UserExistsInNetwork(merged, 42) {
-		t.Fatal("user 42 should exist in merged manifest")
+	if !UserExistsInNetwork(merged, userID) {
+		t.Fatal("remote user should exist in merged manifest")
 	}
 }
 
 func TestMerge_HigherSeqWins(t *testing.T) {
 	kp := makeTestKeyPair(t)
+	userID := testAccountID(t, kp)
 	local := emptyManifest()
 	remote := emptyManifest()
 
 	// local: add a.txt (seq=1)
-	RecordFileAdd(&local, 1, "alice", testFile("a.txt", "hash-a"), kp)
+	RecordFileAdd(&local, userID, "alice", testFile("a.txt", hashA), kp)
 	// remote: also add a.txt then rename (seq=2)
-	RecordFileAdd(&remote, 1, "alice", testFile("a.txt", "hash-a"), kp)
-	RecordFileRename(&remote, 1, "hash-a", "renamed.txt", kp)
+	RecordFileAdd(&remote, userID, "alice", testFile("a.txt", hashA), kp)
+	RecordFileRename(&remote, userID, hashA, "renamed.txt", kp)
 
 	merged, changed := MergeNetworkManifest(local, remote)
 	if !changed {
 		t.Fatal("expected changed=true when remote has higher Seq")
 	}
 	metaKey := MetaKeyFromKP(kp)
-	files := GetUserFiles(merged, 1, &metaKey)
+	files := GetUserFiles(merged, userID, &metaKey)
 	if len(files) != 1 || files[0].Name != "renamed.txt" {
 		t.Fatalf("expected [renamed.txt], got %v", files)
 	}
@@ -222,21 +241,22 @@ func TestMerge_HigherSeqWins(t *testing.T) {
 
 func TestMerge_LowerSeqIgnored(t *testing.T) {
 	kp := makeTestKeyPair(t)
+	userID := testAccountID(t, kp)
 	local := emptyManifest()
 	remote := emptyManifest()
 
 	// local: add then rename (seq=2)
-	RecordFileAdd(&local, 1, "alice", testFile("a.txt", "hash-a"), kp)
-	RecordFileRename(&local, 1, "hash-a", "renamed.txt", kp)
+	RecordFileAdd(&local, userID, "alice", testFile("a.txt", hashA), kp)
+	RecordFileRename(&local, userID, hashA, "renamed.txt", kp)
 	// remote: only add (seq=1)
-	RecordFileAdd(&remote, 1, "alice", testFile("a.txt", "hash-a"), kp)
+	RecordFileAdd(&remote, userID, "alice", testFile("a.txt", hashA), kp)
 
 	merged, changed := MergeNetworkManifest(local, remote)
 	if changed {
 		t.Fatal("expected changed=false when remote has lower Seq")
 	}
 	metaKey := MetaKeyFromKP(kp)
-	files := GetUserFiles(merged, 1, &metaKey)
+	files := GetUserFiles(merged, userID, &metaKey)
 	if len(files) != 1 || files[0].Name != "renamed.txt" {
 		t.Fatalf("local state should be preserved; got %v", files)
 	}
@@ -244,11 +264,12 @@ func TestMerge_LowerSeqIgnored(t *testing.T) {
 
 func TestMerge_InvalidRecordDropped(t *testing.T) {
 	kp := makeTestKeyPair(t)
+	userID := testAccountID(t, kp)
 	remote := emptyManifest()
-	RecordFileAdd(&remote, 1, "alice", testFile("a.txt", "hash-a"), kp)
+	RecordFileAdd(&remote, userID, "alice", testFile("a.txt", hashA), kp)
 
 	// Tamper with the record after signing.
-	remote.Users[1].Records["hash-a"].ContentHash = "evil"
+	remote.Users[userID].Records[hashA].ContentHash = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
 
 	local := emptyManifest()
 	merged, changed := MergeNetworkManifest(local, remote)
@@ -260,8 +281,9 @@ func TestMerge_InvalidRecordDropped(t *testing.T) {
 
 func TestMerge_Idempotent(t *testing.T) {
 	kp := makeTestKeyPair(t)
+	userID := testAccountID(t, kp)
 	m := emptyManifest()
-	RecordFileAdd(&m, 1, "alice", testFile("a.txt", "hash-a"), kp)
+	RecordFileAdd(&m, userID, "alice", testFile("a.txt", hashA), kp)
 
 	_, changed := MergeNetworkManifest(m, m)
 	if changed {
@@ -373,20 +395,20 @@ func TestGetShardHolders_Unknown(t *testing.T) {
 
 func TestMerge_ShardMapUnion(t *testing.T) {
 	local := emptyManifest()
-	RecordShardHolder(&local, "abc123", 0, "node-A")
+	RecordShardHolder(&local, hashA, 0, "node-A")
 
 	remote := emptyManifest()
-	RecordShardHolder(&remote, "abc123", 0, "node-B")
-	RecordShardHolder(&remote, "abc123", 1, "node-C")
+	RecordShardHolder(&remote, hashA, 0, "node-B")
+	RecordShardHolder(&remote, hashA, 1, "node-C")
 
 	merged, changed := MergeNetworkManifest(local, remote)
 	if !changed {
 		t.Fatal("expected changed=true when remote has new holders")
 	}
-	if len(GetShardHolders(merged, "abc123", 0)) != 2 {
+	if len(GetShardHolders(merged, hashA, 0)) != 2 {
 		t.Fatal("expected node-A and node-B for shard 0")
 	}
-	if len(GetShardHolders(merged, "abc123", 1)) != 1 {
+	if len(GetShardHolders(merged, hashA, 1)) != 1 {
 		t.Fatal("expected node-C for shard 1")
 	}
 }
@@ -394,20 +416,20 @@ func TestMerge_ShardMapUnion(t *testing.T) {
 func TestMerge_ShardMapNewFile(t *testing.T) {
 	local := emptyManifest()
 	remote := emptyManifest()
-	RecordShardHolder(&remote, "deadbeef", 0, "node-X")
+	RecordShardHolder(&remote, hashB, 0, "node-X")
 
 	merged, changed := MergeNetworkManifest(local, remote)
 	if !changed {
 		t.Fatal("expected changed=true for entirely new file in shard map")
 	}
-	if len(GetShardHolders(merged, "deadbeef", 0)) != 1 {
+	if len(GetShardHolders(merged, hashB, 0)) != 1 {
 		t.Fatal("expected node-X as holder after merge")
 	}
 }
 
 func TestMerge_ShardMapIdempotent(t *testing.T) {
 	m := emptyManifest()
-	RecordShardHolder(&m, "abc123", 0, "node-A")
+	RecordShardHolder(&m, hashA, 0, "node-A")
 
 	_, changed := MergeNetworkManifest(m, m)
 	if changed {

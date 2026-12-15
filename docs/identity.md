@@ -94,9 +94,9 @@ Everything else — `ShardRequest`, `ShardDelete`, `NodeLeave`, `ManifestSync`, 
 
 > **Scope:** this authenticates that a message came from *the party we handshaked with*, and — because the handshake itself is now [signed with the account key](#signed-handshake-identity-binding-mitm-protection) — *which account* that party is. The STUN control channel remains deliberately plaintext and untrusted (a dumb rendezvous); security lives at the peer endpoints, not the server.
 
-### TURN Relay
+### Relays
 
-When a direct UDP path cannot be established, traffic is routed through the TURN relay. The relay forwards raw UDP frames and only ever sees ciphertext — the session key is computed end-to-end between the two peers, and the relay operator cannot decrypt it.
+When a direct UDP path cannot be established, traffic is routed through the UDP relay or the TCP relay (see [stun.md](stun.md#nat-traversal-fallback-chain)). Both forward frames as-is and only ever see ciphertext — the session key is computed end-to-end between the two peers, and the relay operator cannot decrypt it.
 
 ### Code Reference
 
@@ -105,7 +105,7 @@ When a direct UDP path cannot be established, traffic is routed through the TURN
 | `internal/p2p/peer.go` | `sealForPeer`, `openFromPeer` — AES-256-GCM helpers; `PeerInfo.SessionKey`, `HandshakeDone` |
 | `internal/p2p/client.go` | `completeHandshake` — X25519 → HKDF derivation; `processPeerMessage` — 0x02 decryption |
 | `internal/api/messages.go` | `HandshakeInit` message type, `NewHandshakeInitMessage`, `GetHandshakeInitData` |
-| `internal/p2p/turn.go` | `handleTURNMessages` — passes `ts.peerAddr` so decryption lookup works over relay |
+| `internal/p2p/turn.go` | `handleTURNData` — switches the sender (as vouched for by the relay server) onto the UDP relay and hands the frame to `processPeerMessage` |
 
 ---
 

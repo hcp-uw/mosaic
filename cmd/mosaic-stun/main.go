@@ -45,6 +45,7 @@ func main() {
 
 	if *relayPort != "0" && *relayPort != "" {
 		rs := relay.NewServer(true)
+		rs.NoPerIPLimit = *noRateLimit
 		if err := rs.Start(":" + *relayPort); err != nil {
 			log.Printf("Warning: TCP relay failed to start on port %s: %v", *relayPort, err)
 		} else {

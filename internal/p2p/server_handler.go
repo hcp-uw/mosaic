@@ -104,6 +104,9 @@ func (c *Client) DisconnectFromStun() error {
 	}
 	c.mutex.RUnlock()
 
+	// After NodeLeave, which may itself go out over the relay
+	c.closeTURN()
+
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 

@@ -19,6 +19,13 @@ func RenameFile(req protocol.RenameFileRequest) protocol.RenameFileResponse {
 
 	mosaicDir := shared.MosaicDir()
 
+	if !filesystem.IsSafeFileName(oldName) || !filesystem.IsSafeFileName(newName) {
+		return protocol.RenameFileResponse{
+			Success: false,
+			Details: "invalid file name",
+		}
+	}
+
 	if !filesystem.IsInManifest(mosaicDir, oldName) {
 		return protocol.RenameFileResponse{
 			Success: false,

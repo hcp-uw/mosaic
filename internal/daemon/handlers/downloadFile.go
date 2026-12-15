@@ -17,6 +17,9 @@ import (
 func DownloadFile(req protocol.DownloadFileRequest) protocol.DownloadFileResponse {
 	filename := removePath(req.FilePath)
 	fmt.Println("Daemon: fetching", filename, "from network")
+	if !filesystem.IsSafeFileName(filename) {
+		return protocol.DownloadFileResponse{Success: false, Details: "invalid file name", FileName: filename}
+	}
 
 	if !TryAcquireOp(OpDownload, "Downloading "+filename) {
 		op := GetActiveOp()

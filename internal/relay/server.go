@@ -40,14 +40,36 @@ const (
 	// maxRelayConns is the maximum number of concurrent TCP connections the relay
 	// will accept. Prevents file-descriptor exhaustion from connection floods.
 	maxRelayConns = 200
+
+	// maxRelayConnsPerIP stops one host from taking every relay slot
+	maxRelayConnsPerIP = 10
+
+	// registerTimeout bounds how long a connection may sit before registering
+	registerTimeout = 10 * time.Second
+
+	// forwardWriteTimeout keeps a stalled receiver from blocking its senders
+	forwardWriteTimeout = 5 * time.Second
 )
+
+// relayClient pairs a connection with a write lock so frames forwarded from
+// different senders never interleave on the wire
+type relayClient struct {
+	conn    net.Conn
+	writeMu sync.Mutex
+}
 
 // Server is a TCP relay hub.
 type Server struct {
 	mu      sync.RWMutex
-	clients map[string]net.Conn // peerID → TCP conn
+	clients map[string]*relayClient // peerID → TCP conn
 
 	activeConns atomic.Int32 // tracks live connections for the cap check
+
+	perIPMu    sync.Mutex
+	connsPerIP map[string]int
+
+	// NoPerIPLimit lifts the per-IP cap for local multi-node testing
+	NoPerIPLimit bool
 
 	ln      net.Listener
 	done    chan struct{}
@@ -57,9 +79,10 @@ type Server struct {
 // NewServer creates a relay server. Call Start to begin accepting connections.
 func NewServer(enableLogging bool) *Server {
 	return &Server{
-		clients: make(map[string]net.Conn),
-		done:    make(chan struct{}),
-		logging: enableLogging,
+		clients:    make(map[string]*relayClient),
+		connsPerIP: make(map[string]int),
+		done:       make(chan struct{}),
+		logging:    enableLogging,
 	}
 }
 
@@ -124,7 +147,7 @@ func (s *Server) Stop() {
 	close(s.done)
 	s.mu.Lock()
 	for _, c := range s.clients {
-		c.Close()
+		c.conn.Close()
 	}
 	s.mu.Unlock()
 }
@@ -150,8 +173,19 @@ func (s *Server) acceptLoop() {
 			}
 			continue
 		}
+		ip := remoteIP(conn)
+		if !s.reserveIP(ip) {
+			conn.Close()
+			if s.logging {
+				log.Printf("relay: per-IP limit reached for %s", ip)
+			}
+			continue
+		}
 		s.activeConns.Add(1)
-		go s.handle(conn)
+		go func() {
+			defer s.releaseIP(ip)
+			s.handle(conn)
+		}()
 	}
 }
 
@@ -160,7 +194,9 @@ func (s *Server) handle(conn net.Conn) {
 	defer conn.Close()
 
 	// First frame must be REGISTER.
+	conn.SetReadDeadline(time.Now().Add(registerTimeout)) //nolint:errcheck
 	peerID, err := s.readRegister(conn)
+	conn.SetReadDeadline(time.Time{}) //nolint:errcheck
 	if err != nil {
 		if s.logging {
 			log.Printf("relay: registration failed from %s: %v", conn.RemoteAddr(), err)
@@ -168,8 +204,16 @@ func (s *Server) handle(conn net.Conn) {
 		return
 	}
 
+	client := &relayClient{conn: conn}
 	s.mu.Lock()
-	s.clients[peerID] = conn
+	if existing, taken := s.clients[peerID]; taken && remoteIP(existing.conn) != remoteIP(conn) {
+		s.mu.Unlock()
+		if s.logging {
+			log.Printf("relay: rejecting takeover of %s from %s", peerID[:min8(len(peerID))], conn.RemoteAddr())
+		}
+		return
+	}
+	s.clients[peerID] = client
 	s.mu.Unlock()
 
 	if s.logging {
@@ -177,11 +221,13 @@ func (s *Server) handle(conn net.Conn) {
 	}
 
 	// Send ACK.
+	client.writeMu.Lock()
 	conn.Write([]byte{tagAck}) //nolint:errcheck
+	client.writeMu.Unlock()
 
 	defer func() {
 		s.mu.Lock()
-		if s.clients[peerID] == conn {
+		if s.clients[peerID] == client {
 			delete(s.clients, peerID)
 		}
 		s.mu.Unlock()
@@ -285,14 +331,11 @@ func (s *Server) forward(senderID, targetID string, payload []byte) {
 	copy(hdr[3:], senderBytes)
 	binary.BigEndian.PutUint32(hdr[3+len(senderBytes):], uint32(len(payload)))
 
-	// Write header + payload atomically under a per-connection lock.
-	// We use a simple approach: write header then data. Because TCP is
-	// stream-oriented and we hold the relay lock (read lock on clients map),
-	// concurrent writes could interleave. Use a separate write-mutex approach.
-	// For simplicity here we do two writes with the risk of OS-level atomicity;
-	// in practice TCP write coalescing handles this correctly on Linux/macOS.
 	frame := append(hdr, payload...)
-	target.Write(frame) //nolint:errcheck — best-effort forward
+	target.writeMu.Lock()
+	target.conn.SetWriteDeadline(time.Now().Add(forwardWriteTimeout)) //nolint:errcheck
+	target.conn.Write(frame)                                          //nolint:errcheck — best-effort forward
+	target.writeMu.Unlock()
 }
 
 func min8(n int) int {
@@ -300,4 +343,31 @@ func min8(n int) int {
 		return n
 	}
 	return 8
+}
+
+func remoteIP(conn net.Conn) string {
+	host, _, err := net.SplitHostPort(conn.RemoteAddr().String())
+	if err != nil {
+		return conn.RemoteAddr().String()
+	}
+	return host
+}
+
+func (s *Server) reserveIP(ip string) bool {
+	s.perIPMu.Lock()
+	defer s.perIPMu.Unlock()
+	if !s.NoPerIPLimit && s.connsPerIP[ip] >= maxRelayConnsPerIP {
+		return false
+	}
+	s.connsPerIP[ip]++
+	return true
+}
+
+func (s *Server) releaseIP(ip string) {
+	s.perIPMu.Lock()
+	defer s.perIPMu.Unlock()
+	s.connsPerIP[ip]--
+	if s.connsPerIP[ip] <= 0 {
+		delete(s.connsPerIP, ip)
+	}
 }

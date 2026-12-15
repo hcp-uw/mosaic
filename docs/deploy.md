@@ -6,7 +6,9 @@ Mosaic's public infrastructure is a single server running two processes:
 |---|---|---|---|
 | `mosaic-stun` | 3478 | UDP | Peer discovery, hole punching, TCP relay (embedded) |
 | `mosaic-stun` | 443 | TCP + TLS | TCP relay fallback for UDP-blocked networks |
-| `mosaic-turn` | 3479 | UDP | TURN relay fallback for symmetric NAT |
+| `mosaic-turn` | 3479 | UDP | UDP relay for peers behind symmetric NAT on both sides (see [stun.md](stun.md#tier-2--udp-relay)) |
+
+The UDP relay speaks Mosaic's own protocol, not standard TURN, and clients and server must run the same version: redeploy the server before shipping clients that use it.
 
 The TCP relay is embedded inside `mosaic-stun` (not a separate binary). It uses a self-signed TLS certificate generated at startup and listens on port 443 so it passes through firewalls that only allow HTTPS traffic.
 

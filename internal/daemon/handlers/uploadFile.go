@@ -47,6 +47,9 @@ func uploadFile(path string, keepLocal bool) protocol.UploadFileResponse {
 	}
 
 	filename := removePath(path)
+	if !filesystem.IsSafeFileName(filename) {
+		return protocol.UploadFileResponse{Success: false, Details: "invalid file name"}
+	}
 	mosaicDir := shared.MosaicDir()
 	nodeID := helpers.GetNodeID()
 	realPath := filepath.Join(mosaicDir, filename)

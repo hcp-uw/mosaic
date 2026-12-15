@@ -2,6 +2,7 @@ package transfer
 
 import (
 	"fmt"
+	filesystem "github.com/hcp-uw/mosaic/internal/fileSystem"
 	"os"
 	"path/filepath"
 	"sync"
@@ -216,6 +217,10 @@ func FetchFileBytes(filename string, client *p2p.Client, getHolders func(content
 // DeleteLocalShards removes the shard directory for contentHash from the local
 // shard store. Called when the file owner broadcasts a ShardDelete message.
 func DeleteLocalShards(contentHash string) {
+	if !filesystem.IsValidContentHash(contentHash) {
+		fmt.Printf("[Transfer] DeleteLocalShards: rejecting malformed hash %q\n", contentHash)
+		return
+	}
 	shardDir := filepath.Join(ShardsDir(), contentHash)
 	if err := os.RemoveAll(shardDir); err != nil {
 		fmt.Printf("[Transfer] DeleteLocalShards: could not remove shards for %s: %v\n", contentHash, err)

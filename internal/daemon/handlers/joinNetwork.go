@@ -122,8 +122,8 @@ func runClient(serverAddr string, errCh chan<- error) {
 		return
 	}
 
-	config := p2p.DefaultClientConfig(serverAddr, shared.DefaultTURNServer, shared.TURNUsername, shared.TURNPassword)
-	config.TCPRelayAddress = shared.DefaultTCPRelayServer
+	config := p2p.DefaultClientConfig(serverAddr, relayAddress("MOSAIC_TURN_SERVER", shared.DefaultTURNServer))
+	config.TCPRelayAddress = relayAddress("MOSAIC_TCP_RELAY_SERVER", shared.DefaultTCPRelayServer)
 	config.NodeID = loadOrCreateStunNodeID()
 	config.AccountPrivKey = kp.Private
 	config.AccountPubKeyDER = accountPubDER
@@ -288,6 +288,19 @@ func runClient(serverAddr string, errCh chan<- error) {
 	go startManifestFullSync(client)
 }
 
+// relayAddress lets an env var point a relay at a test server, "off" disables it
+func relayAddress(environmentVariable, fallback string) string {
+	value := strings.TrimSpace(os.Getenv(environmentVariable))
+	switch value {
+	case "":
+		return fallback
+	case "off":
+		return ""
+	default:
+		return value
+	}
+}
+
 // loadOrCreateStunNodeID returns a stable per-machine identifier used by the STUN
 // server to restore this node's queue position after a server restart. It is a
 // random 16-byte hex string persisted at ~/.mosaic-stun-id, generated on first
@@ -428,7 +441,7 @@ func handleManifestSync(mosaicDir string, msg *api.Message) {
 	// Add stubs for files we don't have locally yet.
 	var added []string
 	for _, f := range files {
-		if filesystem.IsInManifest(mosaicDir, f.Name) {
+		if !filesystem.IsSafeFileName(f.Name) || filesystem.IsInManifest(mosaicDir, f.Name) {
 			continue
 		}
 		if err := filesystem.AddToManifest(mosaicDir, f.Name, f.Size, accountID, f.ContentHash); err != nil {
@@ -447,13 +460,59 @@ func handleManifestSync(mosaicDir string, msg *api.Message) {
 
 // handleShardDelete removes all locally-stored shards for the file identified
 // by contentHash. Triggered by a ShardDelete broadcast from the file owner.
+// The message itself is unsigned, so shards are only removed once the owner's
+// signed tombstone shows up in the manifest and nobody else still has the file live
 func handleShardDelete(msg *api.Message) {
 	d, err := msg.GetShardDeleteData()
 	if err != nil {
 		fmt.Printf("handleShardDelete: bad message: %v\n", err)
 		return
 	}
-	transfer.DeleteLocalShards(d.ContentHash)
+	if !filesystem.IsValidContentHash(d.ContentHash) {
+		return
+	}
+	// The owner broadcasts the manifest just before this, so give it a moment to land
+	for attempt := 0; attempt < shardDeleteAttempts; attempt++ {
+		if contentHashTombstoned(d.ContentHash) {
+			transfer.DeleteLocalShards(d.ContentHash)
+			return
+		}
+		time.Sleep(shardDeleteRetryDelay)
+	}
+	fmt.Printf("handleShardDelete: ignoring delete for %s, no signed tombstone in manifest\n", transfer.ShortHash(d.ContentHash))
+}
+
+const (
+	shardDeleteAttempts   = 5
+	shardDeleteRetryDelay = 2 * time.Second
+)
+
+// contentHashTombstoned reports whether some user has a signed delete for the
+// hash and no user still has it live
+func contentHashTombstoned(contentHash string) bool {
+	aesKey, err := filesystem.LoadOrCreateNetworkKey(shared.NetworkKeyPath())
+	if err != nil {
+		return false
+	}
+	manifest, err := filesystem.ReadNetworkManifest(shared.MosaicDir(), aesKey)
+	if err != nil {
+		return false
+	}
+	tombstoned := false
+	for _, user := range manifest.Users {
+		if user == nil {
+			continue
+		}
+		record := user.Records[contentHash]
+		if record == nil {
+			continue
+		}
+		if !record.Deleted {
+			return false
+		}
+		tombstoned = true
+	}
+	return tombstoned
 }
 
 // recordShardHolderForPeer records that the peer reached via peerID holds
@@ -678,6 +737,13 @@ func redistributeShardsToNewPeer(peerID string, client *p2p.Client) {
 func handleShardResponse(msg *api.Message) {
 	d, err := msg.GetShardResponseData()
 	if err != nil || !d.Found || len(d.Data) == 0 {
+		return
+	}
+	if !filesystem.IsValidContentHash(d.FileHash) || d.ShardIndex < 0 || d.ShardIndex >= transfer.TotalShards {
+		return
+	}
+	// Unrequested responses must not overwrite a shard we already hold
+	if transfer.HasLocalShard(d.FileHash, d.ShardIndex) {
 		return
 	}
 

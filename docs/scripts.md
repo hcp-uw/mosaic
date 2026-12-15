@@ -49,14 +49,11 @@ Uses the SSH key at `~/.ssh/mosaic-droplet`.
 
 ## `start.sh` — start servers on the droplet
 
-Starts the STUN and TURN servers. Optionally starts a local `mosaicd` with a forced transport mode for testing.
+Starts the STUN server (with the TCP relay) and the UDP relay.
 
 ```bash
 ./scripts/start.sh                    # auto-detect IP from paths.go
-./scripts/start.sh 1.2.3.4            # explicit public IP for TURN
-./scripts/start.sh -quic              # also start mosaicd forcing QUIC-only transfers
-./scripts/start.sh -udp               # also start mosaicd forcing UDP-only transfers
-./scripts/start.sh 1.2.3.4 -quic      # flags and IP can be in any order
+./scripts/start.sh 1.2.3.4            # explicit public IP (used in log output)
 
 # Local dev — disable per-IP registration cap and ping rate limit so multiple
 # test nodes on the same machine aren't blocked:
@@ -64,16 +61,13 @@ MOSAIC_STUN_NO_RATE_LIMIT=1 ./scripts/start.sh
 ```
 
 **What it does:**
-1. Parses flags and positional args in any order
+1. Takes the public IP from the first argument, or from `DefaultServerIP` in `paths.go`
 2. Builds `mosaic-stun` and `mosaic-turn` if binaries are missing
 3. On Linux (non-root): grants `cap_net_bind_service` to `mosaic-stun` so it can bind port 443; prints a `sudo setcap` fix if that fails
 4. Starts STUN on port `3478` (UDP) + TCP relay on port `443` (TLS), skips if already running
-5. Starts TURN on port `3479` (UDP) with `-public-ip`, skips if already running
-6. If `-quic` or `-udp` is passed: kills any existing `mosaicd`, removes stale PID/socket files, builds `mosaicd`, and starts it with `MOSAIC_TRANSPORT=quic|udp`
+5. Starts the UDP relay (`mosaic-turn`) on port `3479` with `-public-ip`, skips if already running
 
 PID files go to `/var/run/mosaic/`; logs go to `/var/log/mosaic/`.
-
-The `-quic`/`-udp` flags are **dev/testing only** — production clients use auto transport negotiation. When `MOSAIC_TRANSPORT=quic` is set, `mosaicd` will fail shard transfers if QUIC is unavailable rather than falling back to UDP.
 
 ---
 

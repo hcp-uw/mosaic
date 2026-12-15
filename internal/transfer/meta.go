@@ -3,6 +3,7 @@ package transfer
 import (
 	"encoding/json"
 	"fmt"
+	filesystem "github.com/hcp-uw/mosaic/internal/fileSystem"
 	"io"
 	"os"
 	"path/filepath"
@@ -22,6 +23,9 @@ import (
 // since the stripped meta was computed from size 0). Without this, the owner can
 // never locate its own file by name after receiving its shards via redistribution.
 func EnsureShardMeta(fileHash, fileName string, fileSize int) {
+	if !filesystem.IsValidContentHash(fileHash) {
+		return
+	}
 	if existing := FindShardMetaByHash(fileHash); existing != nil && existing.FileName != "" {
 		return // already complete
 	}
@@ -67,6 +71,9 @@ func FindShardMeta(filename string) *ShardMeta {
 
 // FindShardMetaByHash returns the ShardMeta for a given content hash, or nil.
 func FindShardMetaByHash(contentHash string) *ShardMeta {
+	if !filesystem.IsValidContentHash(contentHash) {
+		return nil
+	}
 	data, err := os.ReadFile(filepath.Join(ShardsDir(), contentHash, "meta.json"))
 	if err != nil {
 		return nil
@@ -113,4 +120,14 @@ func copyFile(src, dst string) error {
 	defer out.Close()
 	_, err = io.Copy(out, in)
 	return err
+}
+
+// HasLocalShard reports whether shardIndex of fileHash is already on disk
+func HasLocalShard(fileHash string, shardIndex int) bool {
+	if !filesystem.IsValidContentHash(fileHash) {
+		return false
+	}
+	shardPath := filepath.Join(ShardsDir(), fileHash, fmt.Sprintf("shard%d_%s.dat", shardIndex, fileHash))
+	_, err := os.Stat(shardPath)
+	return err == nil
 }

@@ -37,6 +37,11 @@ func StartServer() error {
 	if err != nil {
 		return fmt.Errorf("listen error: %w", err)
 	}
+	// The socket accepts the login key, so only this user may connect
+	if err := os.Chmod(shared.SocketPath, 0600); err != nil {
+		ln.Close()
+		return fmt.Errorf("could not restrict socket permissions: %w", err)
+	}
 
 	fmt.Println("Daemon listening at", shared.SocketPath)
 	for {

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	filesystem "github.com/hcp-uw/mosaic/internal/fileSystem"
 	"io"
 	"os"
 	"path/filepath"
@@ -93,7 +94,7 @@ func ProbeShardAtPeer(fileHash string, shardIndex int, peerID string, client *p2
 // signals "don't have it" to the prober.
 func HandleShardProbe(msg *api.Message, client *p2p.Client) {
 	d, err := msg.GetShardProbeData()
-	if err != nil {
+	if err != nil || !filesystem.IsValidContentHash(d.FileHash) || d.ShardIndex < 0 {
 		return
 	}
 

@@ -224,6 +224,17 @@ Each encrypted chunk is `[12-byte nonce] || [ciphertext + 16-byte GCM tag]`. The
 
 As a consequence, all copies use a single **canonical chunk size** (`chunkSizeOnDisk`, 8 KB) for both on-disk storage and the wire — the transport (QUIC vs UDP) no longer changes the chunking.
 
+### Known gap: chunk position is not authenticated (no AAD)
+
+Every GCM call in Mosaic passes `nil` as additional authenticated data: shard chunks (`crypto.go`), the manifest (`networkManifest.go`), and peer session frames (`p2p/peer.go`). The nonce is derived from `(fileHash, shardIndex, chunkIndex)`, but it is stored inside the chunk and read back from it on decrypt, so it names the chunk's position without authenticating it. Since every chunk of every file is sealed under the same per-user shard key, a malicious peer can return a **different valid chunk** (another chunk, another shard, or another file of the same user) and `decryptChunk` will accept it.
+
+What catches it today: `handlers/downloadFile.go` re-hashes the rebuilt file against the manifest's `ContentHash` and deletes it on mismatch. That check is late and coarse:
+
+- The swap is only noticed after the whole file is rebuilt, so the download just fails. There is no way to tell which shard or peer was bad and fetch it again from another holder, even though Reed-Solomon has spare shards to use.
+- The check is skipped when the manifest entry has no `ContentHash`.
+
+Fix: pass `"mosaic-shard:" || fileHash || shardIndex || chunkIndex` as AAD in `encryptChunkDeterministic` / `decryptChunk`. A misplaced chunk then fails at the chunk, the shard can be marked bad, and the fetch moves on to another holder. Deterministic encryption still holds because the AAD is also derived from coordinates. Existing shards were sealed without AAD, so this needs either a format version byte or a fallback to opening without AAD during migration.
+
 ### On-Disk Shard Format
 
 Shard files are NOT raw binary. They use a length-prefixed chunk format:

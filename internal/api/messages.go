@@ -80,18 +80,6 @@ const (
 	// ShardProbeAck is the peer's proof-of-possession reply to ShardProbe.
 	// A missing or wrong ContentHash means the peer does not hold the shard.
 	ShardProbeAck MessageType = "shard_probe_ack"
-
-	// TURNRelayAddr is sent by a node after it allocates a TURN relay so that
-	// the peer can route return traffic through the relay instead of sending
-	// directly to the NAT-private IP (which the firewall would drop).
-	TURNRelayAddr MessageType = "turn_relay_addr"
-
-	// TURNRelayAddrFwd is sent by a client TO the STUN server, asking it to
-	// forward a TURNRelayAddr notification to the named peer. This is required
-	// when both nodes are behind symmetric NAT: neither can reach the other via
-	// the TURN relay directly, but both have live UDP connections to the STUN
-	// server (port 3478), so the server can bridge the address exchange.
-	TURNRelayAddrFwd MessageType = "turn_relay_addr_fwd"
 )
 
 // Message represents the base message structure
@@ -514,6 +502,9 @@ func NewManifestSyncMessage(senderID string, manifestJSON []byte) *Message {
 	}
 }
 
+// MaxManifestBytes caps a decompressed manifest from a peer
+const MaxManifestBytes = 64 << 20
+
 // GetManifestSyncData extracts manifest sync data from a message.
 // Detects gzip magic bytes (0x1f 0x8b) and decompresses transparently.
 func (m *Message) GetManifestSyncData() (*ManifestSyncData, error) {
@@ -534,9 +525,13 @@ func (m *Message) GetManifestSyncData() (*ManifestSyncData, error) {
 			return nil, fmt.Errorf("decompress manifest: %w", err)
 		}
 		defer r.Close()
-		decompressed, err := io.ReadAll(r)
+		// Read one byte past the cap so an oversized (or gzip bomb) manifest is detected rather than truncated
+		decompressed, err := io.ReadAll(io.LimitReader(r, MaxManifestBytes+1))
 		if err != nil {
 			return nil, fmt.Errorf("decompress manifest: %w", err)
+		}
+		if len(decompressed) > MaxManifestBytes {
+			return nil, fmt.Errorf("decompress manifest: exceeds %d bytes", MaxManifestBytes)
 		}
 		data.ManifestJSON = decompressed
 	}
@@ -955,63 +950,6 @@ func (m *Message) GetShardDeleteData() (*ShardDeleteData, error) {
 		return nil, err
 	}
 	var d ShardDeleteData
-	return &d, json.Unmarshal(b, &d)
-}
-
-// TURNRelayAddrData carries the TURN relay transport address allocated by the sender.
-// The receiver should route all future traffic for this peer to RelayAddr so that
-// the TURN server can forward it back to the NAT-private node.
-type TURNRelayAddrData struct {
-	RelayAddr string `json:"relayAddr"`
-}
-
-func NewTURNRelayAddrMessage(senderID string, d TURNRelayAddrData) *Message {
-	return &Message{
-		Sign:      NewSignature(senderID),
-		Type:      TURNRelayAddr,
-		Timestamp: time.Now(),
-		Data:      d,
-	}
-}
-
-func (m *Message) GetTURNRelayAddrData() (*TURNRelayAddrData, error) {
-	if m.Type != TURNRelayAddr {
-		return nil, ErrInvalidMessageType
-	}
-	b, err := json.Marshal(m.Data)
-	if err != nil {
-		return nil, err
-	}
-	var d TURNRelayAddrData
-	return &d, json.Unmarshal(b, &d)
-}
-
-// TURNRelayAddrFwdData is sent by a client to the STUN server to forward a
-// relay address to a peer that cannot be reached directly (symmetric NAT).
-// TargetPeerID is the peer's STUN-assigned ID (their registered IP:port string).
-type TURNRelayAddrFwdData struct {
-	TargetPeerID string `json:"targetPeerID"`
-	RelayAddr    string `json:"relayAddr"`
-}
-
-func NewTURNRelayAddrFwdMessage(senderID string, d TURNRelayAddrFwdData) *Message {
-	return &Message{
-		Sign:      NewSignature(senderID),
-		Type:      TURNRelayAddrFwd,
-		Timestamp: time.Now(),
-		Data:      d,
-	}
-}
-
-func (m *Message) GetTURNRelayAddrFwdData() (*TURNRelayAddrFwdData, error) {
-	if m.Type != TURNRelayAddrFwd {
-		return nil, ErrInvalidMessageType
-	}
-	b, err := json.Marshal(m.Data)
-	if err != nil {
-		return nil, err
-	}
-	var d TURNRelayAddrFwdData
 	return &d, json.Unmarshal(b, &d)
 }
 

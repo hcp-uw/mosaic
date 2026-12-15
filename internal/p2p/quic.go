@@ -105,6 +105,14 @@ func (c *Client) quicConnAccept(conn *quic.Conn) {
 		conn.CloseWithError(0, "unknown peer") //nolint:errcheck
 		return
 	}
+	// SNI is self-reported, so at least require a finished handshake and the
+	// same source IP as that peer. Binary shard frames on QUIC skip the session envelope
+	remoteUDP, isUDP := conn.RemoteAddr().(*net.UDPAddr)
+	if !peer.HandshakeDone || !isUDP || peer.Address == nil || !peer.Address.IP.Equal(remoteUDP.IP) {
+		c.mutex.Unlock()
+		conn.CloseWithError(0, "unauthenticated peer") //nolint:errcheck
+		return
+	}
 	if peer.QUICConn != nil {
 		// Both sides dialed simultaneously. Use lexicographic ID to pick the
 		// canonical connection: the one where the smaller-ID peer is the dialer.
@@ -187,7 +195,7 @@ func (c *Client) handleQUICStream(peerID string, stream *quic.ReceiveStream) {
 			// fit in a UDP datagram). Run it through processPeerMessage so the 0x02
 			// session envelope is decrypted, authenticated, and dispatched exactly
 			// as it would be off the UDP path.
-			c.processPeerMessage(frame, nil, false)
+			c.processPeerMessage(frame, nil, transportQUIC)
 		}
 	}
 }

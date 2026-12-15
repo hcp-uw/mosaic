@@ -3,6 +3,7 @@ package transfer
 import (
 	"encoding/binary"
 	"fmt"
+	filesystem "github.com/hcp-uw/mosaic/internal/fileSystem"
 	"io"
 	"os"
 	"path/filepath"
@@ -23,6 +24,9 @@ import (
 // dropped. On QUIC, ShardStreamDone is omitted because the reliable stream EOF
 // is the done signal. On UDP, an explicit ShardStreamDone is still sent.
 func StreamShardToPeer(fileHash string, meta *ShardMeta, shardIndex int, peerID string, client *p2p.Client) {
+	if !filesystem.IsValidContentHash(fileHash) || shardIndex < 0 {
+		return
+	}
 	shardPath := filepath.Join(ShardsDir(), fileHash, fmt.Sprintf("shard%d_%s.dat", shardIndex, fileHash))
 	ackKey := fmt.Sprintf("%s:%d:%s", fileHash, shardIndex, peerID)
 	serveStart := time.Now()
@@ -195,7 +199,7 @@ func streamEncryptedChunks(shardPath string, meta *ShardMeta, shardIndex int, on
 // original requester.
 func HandleShardRequest(msg *api.Message, client *p2p.Client) {
 	d, err := msg.GetShardRequestData()
-	if err != nil {
+	if err != nil || !filesystem.IsValidContentHash(d.FileHash) || d.ShardIndex < 0 {
 		return
 	}
 	requesterID := msg.Sign.PubKey
@@ -243,7 +247,7 @@ func HandleShardRequest(msg *api.Message, client *p2p.Client) {
 // reply before proceeding, so it can retransmit missing chunks inline.
 func HandleShardStreamDone(msg *api.Message, client *p2p.Client) {
 	d, err := msg.GetShardStreamDoneData()
-	if err != nil {
+	if err != nil || !filesystem.IsValidContentHash(d.FileHash) || d.ShardIndex < 0 {
 		return
 	}
 	if d.TotalChunks < 0 || d.TotalChunks > maxChunksPerShard {
